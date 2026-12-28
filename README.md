@@ -383,8 +383,8 @@ This release hardens both the local (`npx`) and remote Vercel MCP transports wit
 
 ## Known Limitations
 
-- **PDF / PNG require local Chromium** — `convert_to_pdf` and `convert_to_image` launch a headless browser. This works fine with `npx` but is unavailable on Vercel's free tier (no bundled Chromium). Set the `PUPPETEER_EXECUTABLE_PATH` environment variable to point to your local Chrome if auto-detection fails.
-- **Chromium version on Vercel** — the remote endpoint uses `@sparticuz/chromium-min` with a pinned tar at v131.0.1. If Vercel bumps the Lambda runtime you may need to update the `CHROMIUM_TAR_URL` env var.
+- **Local PDF and PNG exports** use Chrome, Edge or Chromium. Set `PUPPETEER_EXECUTABLE_PATH` if auto-detection fails.
+- **PDF and PNG on Vercel** use `puppeteer-core` and `@sparticuz/chromium-min`. The first browser export on each instance downloads the Chromium archive matching the pinned helper version and CPU architecture. Keep the helper version exact and match Puppeteer to its Chrome major version.
 - **10 MiB default input limit** — each document is measured in UTF-8 bytes. HTTP sessions can configure `max_input_bytes`. Split large documents into sections before converting.
 - **Session TTL (remote only)** — sessions on the Vercel endpoint expire after 30 minutes of inactivity. Long-running stateful workflows should issue periodic keep-alive calls.
 

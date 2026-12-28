@@ -11,24 +11,32 @@ import {
 import { batchTool } from '../mcp-server/src/batch-convert.js';
 import { callTool } from '../mcp-server/src/tool-handler.js';
 import pkg from '../mcp-server/package.json' with { type: 'json' };
+import webPackage from '../package.json' with { type: 'json' };
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 
-// Setup browser launch helper for Vercel vs Local
-const getBrowser = async () => {
-    const { default: puppeteer } = await import('puppeteer-core');
-    if (process.env.VERCEL) {
-        const { default: chromium } = await import('@sparticuz/chromium-min');
-        return puppeteer.launch({
-            args: chromium.args,
-            defaultViewport: chromium.defaultViewport,
-            executablePath: await chromium.executablePath('https://github.com/sparticuz/chromium/releases/download/v131.0.1/chromium-v131.0.1-pack.tar'),
-            headless: chromium.headless,
-        });
-    } else {
-        const executablePath = process.env.PUPPETEER_EXECUTABLE_PATH || (await import('puppeteer')).executablePath();
-        return puppeteer.launch({ headless: true, executablePath });
+// Concurrent requests on one Vercel instance must wait for the same extraction.
+let chromiumPath: Promise<string> | undefined;
+
+async function getBrowser() {
+    if (!process.env.VERCEL) {
+        const { default: puppeteer } = await import('puppeteer');
+        return puppeteer.launch({ headless: true, executablePath: process.env.PUPPETEER_EXECUTABLE_PATH });
     }
-};
+
+    const { default: puppeteer } = await import('puppeteer-core');
+    const { default: chromium } = await import('@sparticuz/chromium-min');
+    const version = webPackage.dependencies['@sparticuz/chromium-min'];
+    const archive = `https://github.com/Sparticuz/chromium/releases/download/v${version}/chromium-v${version}-pack.${process.arch}.tar`;
+    chromiumPath ??= chromium.executablePath(archive).catch(error => {
+        chromiumPath = undefined;
+        throw error;
+    });
+    return puppeteer.launch({
+        args: chromium.args,
+        executablePath: await chromiumPath,
+        headless: 'shell',
+    });
+}
 
 // Instance interface
 interface McpInstance {

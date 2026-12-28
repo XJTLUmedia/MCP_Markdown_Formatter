@@ -1,6 +1,6 @@
 import { Document, LevelFormat, Packer } from 'docx';
 import { escapeText } from 'entities';
-import type { Browser, PaperFormat } from 'puppeteer-core';
+import type { PaperFormat, PDFOptions } from 'puppeteer-core';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -20,8 +20,20 @@ import {
 } from './platform-converters.js';
 import { markdownToEmailHtml } from './email-html.js';
 
+// The CLI and serverless builds use different Puppeteer releases. Only the
+// public operations needed by the renderer have to match across versions.
+interface RenderBrowser {
+    newPage(): Promise<{
+        setContent(html: string): Promise<void>;
+        pdf(options: Pick<PDFOptions, 'format' | 'margin'>): Promise<Uint8Array>;
+        screenshot(options: { fullPage: true }): Promise<Uint8Array>;
+        close(): Promise<void>;
+    }>;
+    close(): Promise<void>;
+}
+
 export interface ConversionOptions {
-    getBrowser: () => Promise<Browser>;
+    getBrowser: () => Promise<RenderBrowser>;
     max_input_bytes: number;
     default_title: string;
     pdf_page_format?: string;
@@ -85,7 +97,7 @@ export async function renderHtml(markdown: string, title: string, theme?: string
 
 // Share one lazy browser launch across the PDFs in a request.
 export class Converter {
-    private browser?: Promise<Browser>;
+    private browser?: Promise<RenderBrowser>;
     private options: ConversionOptions;
 
     constructor(options: ConversionOptions) {
