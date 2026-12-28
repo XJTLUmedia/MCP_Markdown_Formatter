@@ -5,8 +5,8 @@
 [![npm version](https://img.shields.io/npm/v/@xjtlumedia/markdown-mcp-server.svg)](https://www.npmjs.com/package/@xjtlumedia/markdown-mcp-server)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![MCP Registry](https://img.shields.io/badge/MCP-Registry-purple)](https://registry.modelcontextprotocol.io)
-[![Glama](https://glama.ai/mcp/servers/XJTLUmedia/AI_answer_copier/badge)](https://glama.ai/mcp/servers/XJTLUmedia/AI_answer_copier)
-[![GitHub](https://img.shields.io/github/stars/XJTLUmedia/AI_answer_copier?style=social)](https://github.com/XJTLUmedia/AI_answer_copier)
+[![Glama](https://glama.ai/mcp/servers/XJTLUmedia/MCP_Markdown_Formatter/badge)](https://glama.ai/mcp/servers/XJTLUmedia/MCP_Markdown_Formatter)
+[![GitHub](https://img.shields.io/github/stars/XJTLUmedia/MCP_Markdown_Formatter?style=social)](https://github.com/XJTLUmedia/MCP_Markdown_Formatter)
 
 **A Model Context Protocol (MCP) server that gives your AI assistant 34 powerful tools** — convert Markdown to 22 document formats (PDF, DOCX, HTML, LaTeX, CSV, JSON, XML, XLSX, RTF, PNG, Email HTML…), 10 platform-native formats (Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode), **batch-convert multiple documents in one call**, plus HTML import, markdown repair & lint, and document analysis. Stop copy-pasting. Let the AI do the exporting.
 
@@ -75,8 +75,16 @@ You asked an AI to generate 20 exam questions. It delivered — beautifully. But
 | `extract_links` | Extract all URLs and link text |
 | `generate_toc` | Generate a table of contents |
 | `analyze_document` | Word count, reading time, structure stats |
-| `extract_structure` | Extract document heading hierarchy || `batch_convert` | Batch-convert multiple documents to 22 formats in one call — accepts items[] × formats[], error-isolated per item, optional output_dir |
-Every tool accepts a `markdown` string input and an optional `output_path` to save directly to disk. Binary formats (PDF, DOCX, XLSX, PNG) intelligently guide the AI to save files rather than dumping raw base64.
+| `extract_structure` | Extract document heading hierarchy |
+
+### Batch conversion (1 tool)
+
+`batch_convert` requires non-empty `items` and `formats` arrays. Each item supplies its own `markdown` string and optional `title`. The default input limit is 10 MiB per document. The response includes a summary and a result for each document and format, so a failed conversion leaves other results available.
+
+With `output_dir`, each document gets a new directory on the server. Filenames use sanitized titles and distinct extensions for formats that share a file type. Numeric suffixes prevent collisions. Without `output_dir`, text is returned inline and DOCX, XLSX and PDF are returned as complete base64 strings. For large conversions, use local stdio with `output_dir` to keep responses small.
+
+The email format ID is `email_html`. The alias `email` is also accepted. For single-document conversions, use `markdown` and an optional `output_path`. The `html_to_markdown` tool accepts `html`.
+
 
 ---
 
@@ -201,11 +209,11 @@ The AI calls `convert_to_xml` with structured question/answer extraction.
 
 ### Math & Code as First-Class Citizens
 
-Full support for LaTeX math expressions and syntax-highlighted code blocks. Your `$\sqrt{x^2 + y^2}$` and Python snippets survive every conversion perfectly.
+HTML, PDF and PNG exports render math through KaTeX and preserve fenced code blocks.
 
 ### Smart Binary Handling
 
-Binary formats (PDF, DOCX, XLSX, PNG) don't dump raw base64 into chat. Instead, the server returns actionable guidance so the AI knows to save to a file path — a much better UX.
+Single-document binary tools return a preview and file size when `output_path` is omitted. Batch conversion returns complete base64 content when `output_dir` is omitted.
 
 ### GFM (GitHub Flavored Markdown)
 
@@ -219,9 +227,9 @@ PDF and image exports use headless Chromium for pixel-perfect rendering with:
 - Syntax-highlighted code blocks
 - Print-optimized layouts
 
-### Self-Contained
+### Where documents are processed
 
-Zero runtime dependencies on external APIs. Everything runs locally on your machine. Your data never leaves your computer.
+The stdio server processes documents locally. PDF and PNG rendering can load external images and math styles. HTTP clients send their documents to the configured server.
 
 ---
 
@@ -308,8 +316,8 @@ Zero runtime dependencies on external APIs. Everything runs locally on your mach
 
 ```bash
 # Clone the repository
-git clone https://github.com/XJTLUmedia/AI_answer_copier.git
-cd AI_answer_copier/mcp-server
+git clone https://github.com/XJTLUmedia/MCP_Markdown_Formatter.git
+cd MCP_Markdown_Formatter/mcp-server
 
 # Install dependencies
 npm install
@@ -353,7 +361,7 @@ Try the web interface (no install needed):
 
 We welcome contributions! Whether it's a new export format, a bug fix, or documentation improvement:
 
-1. Fork the [repository](https://github.com/XJTLUmedia/AI_answer_copier)
+1. Fork the [repository](https://github.com/XJTLUmedia/MCP_Markdown_Formatter)
 2. Create a feature branch
 3. Submit a pull request
 

@@ -1,23 +1,26 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.XJTLUmedia/markdown-formatter",
-  "displayName": "AI Answer Copier — Markdown Formatter",
-  "description": "MCP Server with 33 tools: convert Markdown to 23+ document formats (PDF, DOCX, HTML, LaTeX, CSV, JSON, XML, XLSX, RTF, PNG, Email HTML…), 10 platform converters (Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki…), plus HTML import, markdown repair, lint, and document analysis. Built for educators, developers, and AI workflows.",
-  "homepage": "https://ai-answer-copier.vercel.app",
-  "icons": {
-    "light": "https://raw.githubusercontent.com/XJTLUmedia/AI_answer_copier/main/mcp-server/icon.svg",
-    "dark": "https://raw.githubusercontent.com/XJTLUmedia/AI_answer_copier/main/mcp-server/icon.svg"
-  },
+  "title": "AI Answer Copier — Markdown Formatter",
+  "description": "34 tools to convert Markdown in batches, import HTML, repair formatting and analyze documents.",
+  "websiteUrl": "https://ai-answer-copier.vercel.app",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/XJTLUmedia/MCP_Markdown_Formatter/main/mcp-server/icon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": ["any"]
+    }
+  ],
   "repository": {
-    "url": "https://github.com/XJTLUmedia/AI_answer_copier",
+    "url": "https://github.com/XJTLUmedia/MCP_Markdown_Formatter",
     "source": "github"
   },
-  "version": "1.0.5",
+  "version": "2.3.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@xjtlumedia/markdown-mcp-server",
-      "version": "1.0.5",
+      "version": "2.3.2",
       "transport": {
         "type": "stdio"
       }

@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![MCP Registry](https://img.shields.io/badge/MCP-Registry-purple)](https://registry.modelcontextprotocol.io)
 [![Glama](https://glama.ai/mcp/servers/XJTLUmedia/MCP_Markdown_Formatter/badge)](https://glama.ai/mcp/servers/XJTLUmedia/MCP_Markdown_Formatter)
-[![GitHub](https://img.shields.io/github/stars/XJTLUmedia/AI_answer_copier?style=social)](https://github.com/XJTLUmedia/AI_answer_copier)
+[![GitHub](https://img.shields.io/github/stars/XJTLUmedia/MCP_Markdown_Formatter?style=social)](https://github.com/XJTLUmedia/MCP_Markdown_Formatter)
 
 **A Model Context Protocol (MCP) server that gives your AI assistant the power to convert Markdown into 22 professional document formats**, batch-convert multiple documents across 22 formats in one call, analyze documents, repair broken Markdown, and convert across platforms — all without leaving your AI chat.
 
@@ -113,7 +113,7 @@ Use actual MCP instance:
 
 | # | Tool | Input | Description |
 |---|---|---|---|
-| 34 | `batch_convert` | `items[]` × `formats[]` | Batch-convert multiple Markdown documents to 22 formats in one call. Error-isolated per item+format. Optional `output_dir` for file output. Formats: txt, csv, json, xml, xlsx, latex, rtf, docx, pdf, html, md, email, slack, discord, jira, confluence, asciidoc, rst, mediawiki, bbcode, textile, orgmode |
+| 34 | `batch_convert` | `items[]` × `formats[]` | Batch-convert multiple Markdown documents to 22 formats in one call. Error-isolated per item+format. Optional `output_dir` for file output. Formats: txt, csv, json, xml, xlsx, latex, rtf, docx, pdf, html, md, email_html (alias email), slack, discord, jira, confluence, asciidoc, rst, mediawiki, bbcode, textile, orgmode |
 
 ---
 
@@ -289,15 +289,17 @@ Export to PDF, DOCX, HTML, LaTeX, CSV, JSON, XML, XLSX, RTF, PNG, TXT, Markdown 
 
 ### Batch Conversion
 
-Convert multiple Markdown documents to multiple formats in one `batch_convert` call. Errors are isolated per item+format so one failure never blocks the rest.
+`batch_convert` requires non-empty `items` and `formats` arrays. Each item supplies its own `markdown` string and optional `title`. The default input limit is 10 MiB per document. The response includes a summary and a result for each document and format, so a failed conversion leaves other results available.
+
+With `output_dir`, each document gets a new directory on the server. Filenames use sanitized titles and distinct extensions for formats that share a file type. Numeric suffixes prevent collisions. Without `output_dir`, text is returned inline and DOCX, XLSX and PDF are returned as complete base64 strings. For large conversions, use local stdio with `output_dir` to keep responses small.
 
 ### Math & Code as First-Class Citizens
 
-Full support for KaTeX math expressions and syntax-highlighted code blocks. Your `$\sqrt{x^2 + y^2}$` and Python snippets survive every conversion perfectly.
+HTML, PDF and PNG exports render math through KaTeX and preserve fenced code blocks.
 
 ### Smart Binary Handling
 
-Binary formats (PDF, DOCX, XLSX, PNG) don't dump raw base64 into chat. The server returns actionable guidance so the AI knows to save to a file path.
+Single-document binary tools return a preview and file size when `output_path` is omitted. Batch conversion returns complete base64 content when `output_dir` is omitted.
 
 ### Document Analysis & Repair
 
@@ -311,9 +313,9 @@ Tables, task lists, strikethrough, autolinks — all parsed correctly via `remar
 
 PDF and image exports use headless Chromium for pixel-perfect rendering with full CSS styling, KaTeX math, syntax highlighting, and print-optimized layouts.
 
-### Self-Contained
+### Where documents are processed
 
-Zero runtime dependencies on external APIs. Everything runs locally. Your data never leaves your computer.
+The stdio server processes documents locally. PDF and PNG rendering can load external images and math styles. HTTP clients send their documents to the configured server.
 
 ---
 
@@ -374,7 +376,7 @@ This release hardens both the local (`npx`) and remote Vercel MCP transports wit
 | 4 | **Session map memory leak** — `instances` Map now evicts stale sessions after 30 minutes (`SESSION_TTL_MS`); `McpInstance` tracks `lastUsed` | Vercel `/api/mcp` |
 | 5 | **`keepAlive` interval not cleared** on normal SSE stream end — added inner `try/finally` that always calls `clearInterval(keepAlive)` | Vercel `/api/mcp` |
 | 6 | **`_initialized` SDK-internal access** — replaced bare `@ts-ignore` with a `typeof` guard so the server fails gracefully after SDK upgrades | Vercel `/api/mcp` |
-| 7 | **No input size validation** — added 1 GB hard limit (`MAX_INPUT_BYTES`) to all tool calls to prevent runaway CPU/memory on oversized payloads | Both transports |
+| 7 | **No input size validation** — added a per-document input limit to prevent runaway CPU/memory on oversized payloads | Both transports |
 | 8 | **DELETE method creates new session** — handler now returns `200` immediately on DELETE, preventing phantom session creation | Vercel `/api/mcp` |
 
 ---
@@ -383,7 +385,7 @@ This release hardens both the local (`npx`) and remote Vercel MCP transports wit
 
 - **PDF / PNG require local Chromium** — `convert_to_pdf` and `convert_to_image` launch a headless browser. This works fine with `npx` but is unavailable on Vercel's free tier (no bundled Chromium). Set the `PUPPETEER_EXECUTABLE_PATH` environment variable to point to your local Chrome if auto-detection fails.
 - **Chromium version on Vercel** — the remote endpoint uses `@sparticuz/chromium-min` with a pinned tar at v131.0.1. If Vercel bumps the Lambda runtime you may need to update the `CHROMIUM_TAR_URL` env var.
-- **1 MB input limit** — all tool calls reject inputs larger than 1 MB. Split large documents into sections before converting.
+- **10 MiB default input limit** — each document is measured in UTF-8 bytes. HTTP sessions can configure `max_input_bytes`. Split large documents into sections before converting.
 - **Session TTL (remote only)** — sessions on the Vercel endpoint expire after 30 minutes of inactivity. Long-running stateful workflows should issue periodic keep-alive calls.
 
 ---
@@ -392,7 +394,8 @@ This release hardens both the local (`npx`) and remote Vercel MCP transports wit
 
 ```bash
 # Clone the repository
-git clone https://github.com/XJTLUmedia/AI_answer_copier.git
+git clone https://github.com/XJTLUmedia/MCP_Markdown_Formatter.git
+cd MCP_Markdown_Formatter
 
 # Web app
 npm install
@@ -427,7 +430,7 @@ npm run inspector  # test with MCP Inspector
 
 We welcome contributions! Whether it's a new export format, a bug fix, or documentation improvement — please consider making a pull request.
 
-1. Fork the [repository](https://github.com/XJTLUmedia/AI_answer_copier)
+1. Fork the [repository](https://github.com/XJTLUmedia/MCP_Markdown_Formatter)
 2. Create a feature branch
 3. Submit a pull request
 

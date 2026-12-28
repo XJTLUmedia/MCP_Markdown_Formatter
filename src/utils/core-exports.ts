@@ -14,23 +14,29 @@ import {
 
 import * as XLSX from 'xlsx';
 
-// ... (previous code)
+import { escapeText } from 'entities';
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import { toString } from 'mdast-util-to-string';
+import type { Table as MarkdownTable } from 'mdast';
 
-/**
- * Export table content only as CSV string
- */
+const parser = unified().use(remarkParse).use(remarkGfm);
+
+function tableRows(table: MarkdownTable): string[][] {
+    const width = table.children[0].children.length;
+    return table.children.map(row => Array.from({ length: width }, (_, index) =>
+        row.children[index] ? toString(row.children[index], { includeHtml: false }) : ''));
+}
+
+/** Extract GFM tables, preserving empty cells and literal pipes. */
 export function generateCSV(content: string): string {
-    // Strip fenced code blocks first so pipes inside code don't get treated as table rows
-    const stripped = content.replace(/```[\s\S]*?```/g, '').replace(/~~~[\s\S]*?~~~/g, '');
-    const tableLines = stripped.match(/^\s*\|.*\|\s*$/gm);
-    if (!tableLines) return "";
-    let csv = "";
-    tableLines.forEach(line => {
-        if (/^\s*\|?[\s\-:|]+\|?\s*$/.test(line)) return; // separator row
-        const cells = line.split('|').map(c => c.trim()).filter(c => c !== "").map(c => stripMarkdown(c));
-        if (cells.length > 0) csv += cells.map(c => `"${c.replace(/"/g, '""')}"`).join(',') + "\n";
-    });
-    return csv;
+    return parser.parse(content).children
+        .filter(node => node.type === 'table')
+        .map(table => tableRows(table).map(row =>
+            row.map(cell => `"${cell.replace(/"/g, '""')}"`).join(',') + '\n'
+        ).join(''))
+        .join('\n');
 }
 
 /**
@@ -41,7 +47,7 @@ export function generateJSON(content: string, title: string = 'document'): strin
         title: title,
         export_timestamp: new Date().toISOString(),
         content: stripMarkdown(content),
-        structured_content: content.split('\n\n').map(block => stripMarkdown(block))
+        structured_content: content.split(/\r?\n\r?\n/).map(block => stripMarkdown(block))
     };
     return JSON.stringify(data, null, 2);
 }
@@ -51,8 +57,8 @@ export function generateJSON(content: string, title: string = 'document'): strin
  */
 export function generateXML(content: string, title: string = 'document'): string {
     let xml = `<?xml version="1.0" encoding="UTF-8"?>\n<document>\n`;
-    xml += `  <title>${title}</title>\n`;
-    xml += `  <content><![CDATA[${stripMarkdown(content)}]]></content>\n`;
+    xml += `  <title>${escapeText(title)}</title>\n`;
+    xml += `  <content><![CDATA[${stripMarkdown(content).replaceAll(']]>', ']]]]><![CDATA[>')}]]></content>\n`;
     xml += `  <metadata>\n    <timestamp>${new Date().toISOString()}</timestamp>\n  </metadata>\n`;
     xml += `</document>`;
     return xml;
@@ -63,42 +69,27 @@ export function generateXML(content: string, title: string = 'document'): string
  */
 export function parseMarkdownToTableData(content: string): string[][] {
     const tableData: string[][] = [];
-    const paragraphs = content.split('\n\n');
-
-    paragraphs.forEach(para => {
-        const lines = para.trim().split('\n');
-        const isTable = lines.some(l => l.includes('|'));
-
-        if (isTable) {
-            lines.forEach(line => {
-                if (line.includes('---')) return;
-                const cells = line.split('|').map(c => c.trim()).filter(c => c !== "").map(c => stripMarkdown(c));
-                if (cells.length > 0) tableData.push(cells);
-            });
-        } else {
-            const cleaned = stripMarkdown(para);
+    for (const node of parser.parse(content).children) {
+        if (node.type === 'table') {
+            for (const row of tableRows(node)) tableData.push(row);
+        } else if (node.position) {
+            const cleaned = stripMarkdown(content.slice(node.position.start.offset, node.position.end.offset));
             if (cleaned) tableData.push([cleaned]);
         }
-    });
+    }
     return tableData;
 }
 
-/**
- * Generate XLSX Buffer
- */
-export function generateXLSXIndex(content: string): Buffer {
-    const tableData = parseMarkdownToTableData(content);
-    const ws = XLSX.utils.aoa_to_sheet(tableData);
+export function generateXLSXIndex(content: string): ArrayBuffer {
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Document");
-    // Write to buffer
-    return XLSX.write(wb, { bookType: 'xlsx', type: 'buffer' }) as Buffer;
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(parseMarkdownToTableData(content)), 'Document');
+    return XLSX.write(wb, { bookType: 'xlsx', type: 'array' }) as ArrayBuffer;
 }
 
 export function stripMarkdown(text: string): string {
     if (!text) return "";
 
-    let clean = text;
+    let clean = text.replace(/\r\n?/g, '\n');
 
     // 1. Block Level: Code Blocks
     clean = clean.replace(/```[\s\S]*?```/g, m => m.replace(/```\w*\n?/g, '').replace(/```/g, '').trim());
@@ -140,7 +131,7 @@ export function stripMarkdown(text: string): string {
 
     // 7. Inline: Code & HTML
     clean = clean.replace(/`([^`]+)`/g, '$1');
-    clean = clean.replace(/<[^>]*>/g, '');
+    clean = clean.replace(/<\/?[a-z][\w-]*(?:[ \t][^<>\r\n]*)?\/?>/gi, '');
 
     // 8. Final Polish: Pipes & Escaped Chars
     clean = clean.replace(/\|/g, ' ');
@@ -161,10 +152,12 @@ export function stripMarkdown(text: string): string {
 export function parseMarkdownTable(tableText: string): { headers: string[], rows: string[][] } {
     const lines = tableText.trim().split('\n').filter(line => line.trim());
     if (lines.length < 2) return { headers: [], rows: [] };
-    const headers = lines[0].split('|').map(c => c.trim()).filter(c => c);
+    const splitRow = (line: string) => line.trim().replace(/^\||(?<!\\)\|$/g, '')
+        .split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'));
+    const headers = splitRow(lines[0]);
     const rows: string[][] = [];
     for (let i = 2; i < lines.length; i++) {
-        const cells = lines[i].split('|').map(c => c.trim()).filter(c => c);
+        const cells = splitRow(lines[i]);
         if (cells.length > 0) rows.push(cells);
     }
     return { headers, rows };
@@ -290,7 +283,7 @@ function convertTableToLatex(tableLines: string[], footnoteMap: Record<string, s
 export function parseMarkdownToLaTeX(content: string): string {
     // Pre-process: collect footnote definitions and strip them
     const { footnoteMap, cleaned } = collectFootnoteDefinitions(content);
-    const lines = cleaned.split('\n');
+    const lines = cleaned.split(/\r\n?|\n/);
     const result: string[] = [];
     let i = 0;
     let inCodeBlock = false;
@@ -332,7 +325,7 @@ export function parseMarkdownToLaTeX(content: string): string {
         }
 
         // Horizontal rules
-        if (/^(\*\*\*|---|__{3,})\s*$/.test(trimmed)) {
+        if (!inCodeBlock && /^(\*\*\*|---|__{3,})\s*$/.test(trimmed)) {
             result.push('\\begin{center}\\rule{0.5\\linewidth}{0.5pt}\\end{center}');
             i++;
             continue;
@@ -536,14 +529,14 @@ export function parseMarkdownToDocx(content: string): DocxParseResult {
     }
 
     const elements: (Paragraph | Table)[] = [];
-    const lines = cleaned.split('\n');
+    const lines = cleaned.split(/\r\n?|\n/);
     let i = 0;
     let inCodeBlock = false;
     let codeBlockContent: string[] = [];
     while (i < lines.length) {
         const line = lines[i];
         const trimmed = line.trim();
-        if (/^(\*\*\*|---|__{3,})\s*$/.test(trimmed)) {
+        if (!inCodeBlock && /^(\*\*\*|---|__{3,})\s*$/.test(trimmed)) {
             elements.push(new Paragraph({ border: { bottom: { color: 'CCCCCC', space: 1, style: BorderStyle.SINGLE, size: 6 } }, spacing: { before: 200, after: 200 } }));
             i++; continue;
         }
@@ -623,6 +616,9 @@ export function parseMarkdownToDocx(content: string): DocxParseResult {
         }
         i++;
     }
+    if (inCodeBlock && codeBlockContent.length) {
+        elements.push(new Paragraph({ children: [new TextRun({ text: codeBlockContent.join('\n'), font: 'Consolas', size: 20 })] }));
+    }
     return { elements, footnotes: docxFootnotes };
 }
 
@@ -634,7 +630,7 @@ export function encodeRTFText(str: string): string {
     for (let i = 0; i < str.length; i++) {
         const charCode = str.charCodeAt(i);
         if (charCode > 127) {
-            res += `\\u${charCode}?`;
+            res += `\\u${charCode > 32767 ? charCode - 65536 : charCode}?`;
         } else if (str[i] === '\\' || str[i] === '{' || str[i] === '}') {
             res += '\\' + str[i];
         } else {
@@ -716,8 +712,11 @@ export function parseInlineToRTF(text: string, footnoteMap?: Record<string, stri
 export function parseMarkdownToRTF(content: string): string {
     // Pre-process: collect footnote definitions
     const { footnoteMap, cleaned } = collectFootnoteDefinitions(content);
-    const lines = cleaned.split('\n');
-    let rtf = "";
+    const lines = cleaned.split(/\r\n?|\n/);
+    let rtf = "{\\rtf1\\ansi\\ansicpg1252\\deff0\\nouicompat\n" +
+        "{\\fonttbl{\\f0\\fnil\\fcharset0 Calibri;}{\\f1\\fnil\\fcharset0 Consolas;}{\\f2\\fnil\\fcharset0 Cambria Math;}}\n" +
+        "{\\colortbl ;\\red0\\green0\\blue0;\\red102\\green102\\blue102;\\red240\\green240\\blue240;\\red79\\green70\\blue229;\\red229\\green231\\blue235;\\red204\\green204\\blue204;}\n" +
+        "\\viewkind4\\uc1\\f0\\fs24 ";
     let i = 0;
     let inCodeBlock = false;
     let codeBlockContent: string[] = [];
@@ -727,7 +726,7 @@ export function parseMarkdownToRTF(content: string): string {
         const trimmed = line.trim();
 
         // Horizontal Rule
-        if (/^(\*\*\*|---|__{3,})\s*$/.test(trimmed)) {
+        if (!inCodeBlock && /^(\*\*\*|---|__{3,})\s*$/.test(trimmed)) {
             rtf += "\\pard\\sb200\\sa200\\brdrb\\brdrs\\brdrw10\\brdrcf6\\par\n";
             i++; continue;
         }
@@ -735,7 +734,7 @@ export function parseMarkdownToRTF(content: string): string {
         // Code Block
         if (trimmed.startsWith('```')) {
             if (inCodeBlock) {
-                rtf += "{\\pard\\f1\\fs20\\highlight3 " + encodeRTFText(codeBlockContent.join("\\line\n")) + "\\par}\n";
+                rtf += "{\\pard\\f1\\fs20\\highlight3 " + codeBlockContent.map(encodeRTFText).join("\\line\n") + "\\par}\n";
                 codeBlockContent = []; inCodeBlock = false;
             } else { inCodeBlock = true; }
             i++; continue;
@@ -843,5 +842,8 @@ export function parseMarkdownToRTF(content: string): string {
         }
         i++;
     }
-    return rtf;
+    if (inCodeBlock && codeBlockContent.length) {
+        rtf += "{\\pard\\f1\\fs20\\highlight3 " + codeBlockContent.map(encodeRTFText).join("\\line\n") + "\\par}\n";
+    }
+    return rtf + "}";
 }

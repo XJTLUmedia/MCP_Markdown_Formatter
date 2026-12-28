@@ -10,55 +10,15 @@ import {
     ListResourceTemplatesRequestSchema,
     ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { unified } from 'unified';
-import remarkParse from 'remark-parse';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import remarkStringify from 'remark-stringify';
-import remarkRehype from 'remark-rehype';
-import rehypeKatex from 'rehype-katex';
-import rehypeStringify from 'rehype-stringify';
+import { batchTool } from './batch-convert.js';
+import { callTool } from './tool-handler.js';
+import { createRequire } from 'node:module';
 import puppeteer from 'puppeteer-core';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import {
-    stripMarkdown,
-    parseMarkdownToRTF,
-    parseMarkdownToDocx,
-    parseMarkdownToLaTeX,
-    generateCSV,
-    generateJSON,
-    generateXML,
-    generateXLSXIndex,
-    cleanMarkdownText
-} from "./core-exports.js";
-import { Packer } from "docx";
-import {
-    markdownToSlack,
-    markdownToDiscord,
-    markdownToJira,
-    markdownToConfluence,
-    markdownToAsciiDoc,
-    markdownToRST,
-    markdownToMediaWiki,
-    markdownToBBCode,
-    markdownToTextile,
-    markdownToOrgMode,
-} from "./platform-converters.js";
-import {
-    repairMarkdown,
-    lintMarkdown,
-} from "./markdown-repair.js";
-import {
-    extractCodeBlocks,
-    extractLinks,
-    generateTOC,
-    analyzeDocument,
-    extractStructure,
-} from "./document-analysis.js";
-import { htmlToMarkdown } from "./html-import.js";
-import { markdownToEmailHtml } from "./email-html.js";
+
+const pkg = createRequire(import.meta.url)('../package.json');
 
 // Find Chrome/Chromium executable on the system
 async function findChrome(): Promise<string> {
@@ -113,7 +73,7 @@ async function findChrome(): Promise<string> {
 const server = new Server(
     {
         name: "markdown-formatter-mcp",
-        version: "1.0.0",
+        version: pkg.version,
     },
     {
         capabilities: {
@@ -124,75 +84,18 @@ const server = new Server(
     }
 );
 
-// Binary format types that need special handling
-const BINARY_FORMATS = ['docx', 'pdf', 'xlsx', 'png', 'image'] as const;
-type BinaryFormat = typeof BINARY_FORMATS[number];
-
-// Helper to handle output (save to file or return content)
-async function handleOutput(
-    content: string | Buffer,
-    outputPath?: string,
-    options?: { format?: string; sizeBytes?: number; description?: string }
-): Promise<{ content: any[], isError?: boolean }> {
-    if (outputPath) {
-        try {
-            await fs.mkdir(path.dirname(outputPath), { recursive: true });
-            await fs.writeFile(outputPath, content);
-            const stats = await fs.stat(outputPath);
-            return {
-                content: [{
-                    type: "text",
-                    text: JSON.stringify({
-                        success: true,
-                        message: `Successfully saved to ${outputPath}`,
-                        file_path: outputPath,
-                        file_size_bytes: stats.size,
-                        format: options?.format || 'unknown'
-                    }, null, 2)
-                }]
-            };
-        } catch (err: any) {
-            return { content: [{ type: "text", text: `Error saving to file: ${err.message}` }], isError: true };
-        }
-    }
-
-    // For binary content without output_path, return helpful guidance
-    if (Buffer.isBuffer(content)) {
-        const sizeBytes = content.length;
-        const format = options?.format || 'binary';
-
-        // For AI usability, don't dump raw Base64 - provide actionable guidance
-        return {
-            content: [{
-                type: "text",
-                text: JSON.stringify({
-                    success: true,
-                    format: format,
-                    file_size_bytes: sizeBytes,
-                    description: options?.description || `Generated ${format.toUpperCase()} binary content`,
-                    hint: `This is a binary file format. To save the file, call this tool again with the 'output_path' parameter specifying where to save it (e.g., "C:/Documents/output.${format}" or "./output.${format}").`,
-                    base64_preview: content.toString('base64').substring(0, 100) + '...',
-                    full_base64_length: content.toString('base64').length
-                }, null, 2)
-            }]
-        };
-    } else {
-        return { content: [{ type: "text", text: content }] };
-    }
-}
-
 // --- Shared parameter description constants ---
 const PARAM_MARKDOWN = "The raw Markdown source text to convert. Supports GitHub-Flavored Markdown (tables, task lists, strikethrough) and KaTeX math expressions. Pass the full document content as a string, not a file path.";
 const PARAM_OUTPUT_PATH_TEXT = "Optional. Absolute or relative file path (e.g. './output.txt') where the result will be saved. Parent directories are created automatically. If omitted, the converted text content is returned directly in the response as a string. If provided, the file is written to disk and a JSON summary with { success, file_path, file_size_bytes, format } is returned instead.";
 const PARAM_OUTPUT_PATH_BINARY = (fmt: string) =>
     `Optional. Absolute or relative file path (e.g. './output.${fmt}') where the binary file will be saved. Parent directories are created automatically. If provided, the file is written to disk and a JSON summary with { success, file_path, file_size_bytes, format } is returned. If omitted, a JSON object with { format, file_size_bytes, hint, base64_preview } is returned — the hint will instruct you to call the tool again with output_path to save the file. Binary formats (${fmt.toUpperCase()}) should almost always specify output_path.`;
-const PARAM_TITLE = "Optional. A document title string. Used as the root element name or document metadata title in the output. Defaults to 'document' if omitted.";
+const PARAM_TITLE = "Optional document title for metadata. Defaults to 'document' unless configured otherwise.";
 
 // Text-output tool annotations: no file write when output_path is omitted → read-only; with output_path → side effect
 const TEXT_TOOL_ANNOTATIONS = {
     title: undefined as string | undefined,
     readOnlyHint: false,      // can write files when output_path is provided
-    destructiveHint: false,    // overwrites files at output_path without warning
+    destructiveHint: true,     // overwrites files at output_path without warning
     idempotentHint: true,      // same input always produces the same output
     openWorldHint: false,      // does not interact with external services
 };
@@ -201,9 +104,9 @@ const TEXT_TOOL_ANNOTATIONS = {
 const BROWSER_TOOL_ANNOTATIONS = {
     title: undefined as string | undefined,
     readOnlyHint: false,
-    destructiveHint: false,
+    destructiveHint: true,
     idempotentHint: true,
-    openWorldHint: false,      // Puppeteer runs a local headless browser, no network needed for rendering
+    openWorldHint: true,       // Rendered documents may load external images or fonts
 };
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -224,7 +127,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -244,7 +147,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -264,7 +167,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -285,7 +188,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -307,7 +210,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("docx") },
                     },
                     required: ["markdown"],
@@ -331,7 +234,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("pdf") },
                     },
                     required: ["markdown"],
@@ -354,7 +257,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("png") },
                     },
                     required: ["markdown"],
@@ -371,11 +274,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "When output_path is omitted, returns the CSV text directly as a string. " +
                     "Returns: CSV text string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this for lightweight tabular export or when downstream tools expect CSV. " +
-                    "Prefer convert_to_xlsx for Excel-compatible spreadsheets with multiple sheets, or convert_to_json for structured data.",
+                    "Prefer convert_to_xlsx for Excel-compatible spreadsheets with surrounding text, or convert_to_json for structured data.",
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -385,18 +288,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             {
                 name: "convert_to_json",
                 description:
-                    "Convert Markdown to a structured JSON representation. Parses the document into a JSON object with the document title " +
-                    "as the root key, containing arrays of section objects with headings, paragraphs, lists, code blocks, and tables. " +
+                    "Convert Markdown to JSON with title, export_timestamp, plain text content, " +
+                    "and structured_content, an array of text blocks split on blank lines. " +
                     "Useful for programmatic analysis or feeding structured content into other systems. " +
                     "Side effects: when output_path is provided, writes the JSON to disk (creates parent directories, overwrites existing files). " +
                     "When output_path is omitted, returns the JSON string directly. " +
                     "Returns: JSON string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
-                    "Use this when you need a machine-readable AST-like representation of the Markdown content. " +
+                    "Use this when you need a machine-readable text representation of the Markdown content. " +
                     "Prefer convert_to_xml for XML-based interchange, or convert_to_csv/convert_to_xlsx for tabular data extraction.",
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         title: { type: "string", description: PARAM_TITLE },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
@@ -407,8 +310,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             {
                 name: "convert_to_xml",
                 description:
-                    "Convert Markdown to an XML document. Parses the Markdown into a structured XML tree with a root element named after " +
-                    "the title parameter, containing <section>, <heading>, <paragraph>, <list>, <code>, and <table> elements. " +
+                    "Convert Markdown to XML with a <document> root, <title>, plain text <content>, " +
+                    "and an export timestamp in <metadata>. " +
                     "Produces well-formed XML with an <?xml?> declaration. " +
                     "Side effects: when output_path is provided, writes the XML to disk (creates parent directories, overwrites existing files). " +
                     "When output_path is omitted, returns the XML string directly. " +
@@ -418,8 +321,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
-                        title: { type: "string", description: "Optional. The root XML element name and document title. Must be a valid XML element name (no spaces or special characters). Defaults to 'document' if omitted." },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
+                        title: { type: "string", description: PARAM_TITLE },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -430,18 +333,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 name: "convert_to_xlsx",
                 description:
                     "Convert Markdown tables to a Microsoft Excel XLSX spreadsheet. Parses GFM pipe-tables from the input " +
-                    "and creates an Excel workbook. Each table becomes a sheet in the workbook. Non-table content is ignored. " +
-                    "If the Markdown contains no tables, produces an empty workbook. " +
+                    "and creates one Document sheet containing table rows and surrounding text. " +
+                    "Non-table blocks appear in the first column. " +
                     "This is a binary format — output_path should almost always be provided. " +
                     "Side effects: when output_path is provided, writes the XLSX binary to disk (creates parent directories, overwrites existing files). " +
                     "When output_path is omitted, returns JSON { format: 'xlsx', file_size_bytes, hint, base64_preview }. " +
                     "Returns: JSON write-confirmation (if output_path set), or JSON binary-guidance object (if omitted). " +
-                    "Use this when you need a full Excel file with formatting. " +
+                    "Use this when you need an editable Excel workbook. " +
                     "Prefer convert_to_csv for lightweight plain-text tabular export, or convert_to_json for structured programmatic access.",
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("xlsx") },
                     },
                     required: ["markdown"],
@@ -458,12 +361,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "When output_path is omitted, returns the full HTML string directly. " +
                     "Returns: HTML document string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this when you need a file saved to disk or when you need the full document. " +
-                    "Prefer generate_html if you only need the HTML string returned directly (no file I/O) and want inline styles without a CDN link. " +
+                    "Prefer generate_html if you only need the HTML string returned directly (no file I/O). " +
                     "Prefer convert_to_pdf for print-ready output, or convert_to_image for a visual snapshot.",
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -485,7 +388,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         harmonize: { type: "boolean", description: "Optional. When true, normalizes Markdown syntax (ATX headers, '-' list markers, fenced code blocks, consistent indentation) before returning or saving. When false or omitted, the Markdown is passed through unchanged. Defaults to false." },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
@@ -496,9 +399,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             {
                 name: "generate_html",
                 description:
-                    "Generate a complete, self-contained HTML document from Markdown with all styles inlined. " +
+                    "Generate a complete HTML document from Markdown with embedded styles. " +
                     "Renders GFM (tables, task lists, strikethrough) and KaTeX math into a full HTML page with an embedded <style> block " +
-                    "and a KaTeX CSS CDN link. Returns the HTML string directly — no file is written to disk. " +
+                    "and a KaTeX CSS CDN link when math is present. Returns the HTML string directly — no file is written to disk. " +
                     "Side effects: none. This tool is read-only and performs no file I/O. " +
                     "Returns: a complete HTML document string (<!DOCTYPE html>…</html>) with inline styles, ready for rendering in a browser. " +
                     "The optional title parameter sets the <title> tag in the HTML <head> section. " +
@@ -508,8 +411,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
-                        title: { type: "string", description: "Optional. Sets the <title> tag in the HTML document's <head> section. Displayed in browser tabs and bookmarks. Defaults to 'Document' if omitted." },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
+                        title: { type: "string", description: "Optional. Sets the <title> tag in the HTML document's <head> section. Displayed in browser tabs and bookmarks. Defaults to 'document' unless configured otherwise." },
                     },
                     required: ["markdown"],
                 },
@@ -531,7 +434,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -546,7 +449,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -561,7 +464,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -576,7 +479,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -591,7 +494,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -606,7 +509,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -621,7 +524,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -636,7 +539,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -650,7 +553,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -665,7 +568,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -681,7 +584,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: PARAM_MARKDOWN },
+                        markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -698,7 +601,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        html: { type: "string", description: "The HTML content to convert to Markdown. Can be a full HTML document or a fragment." },
+                        html: { type: "string", minLength: 1, description: "The HTML content to convert to Markdown. Can be a full HTML document or a fragment." },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["html"],
@@ -715,7 +618,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The potentially broken Markdown text to repair." },
+                        markdown: { type: "string", minLength: 1, description: "The potentially broken Markdown text to repair." },
                         output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                     },
                     required: ["markdown"],
@@ -732,7 +635,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The Markdown text to lint." },
+                        markdown: { type: "string", minLength: 1, description: "The Markdown text to lint." },
                     },
                     required: ["markdown"],
                 },
@@ -754,7 +657,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The Markdown text to extract code blocks from." },
+                        markdown: { type: "string", minLength: 1, description: "The Markdown text to extract code blocks from." },
                     },
                     required: ["markdown"],
                 },
@@ -775,7 +678,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The Markdown text to extract links from." },
+                        markdown: { type: "string", minLength: 1, description: "The Markdown text to extract links from." },
                     },
                     required: ["markdown"],
                 },
@@ -796,8 +699,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The Markdown text to generate a TOC from." },
-                        max_depth: { type: "number", description: "Maximum heading depth to include (1-6, default: 6)." },
+                        markdown: { type: "string", minLength: 1, description: "The Markdown text to generate a TOC from." },
+                        max_depth: { type: "integer", minimum: 1, maximum: 6, description: "Maximum heading depth to include (1-6, default: 6)." },
                     },
                     required: ["markdown"],
                 },
@@ -818,7 +721,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The Markdown text to analyze." },
+                        markdown: { type: "string", minLength: 1, description: "The Markdown text to analyze." },
                     },
                     required: ["markdown"],
                 },
@@ -839,7 +742,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 inputSchema: {
                     type: "object" as const,
                     properties: {
-                        markdown: { type: "string", description: "The Markdown text to extract structure from." },
+                        markdown: { type: "string", minLength: 1, description: "The Markdown text to extract structure from." },
                     },
                     required: ["markdown"],
                 },
@@ -851,52 +754,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     openWorldHint: false,
                 },
             },
-            // ── Batch conversion tool ──
-            {
-                name: "batch_convert",
-                description:
-                    "Batch convert multiple markdown documents to multiple output formats in a single call. " +
-                    "Supports all conversion formats: txt, csv, json, xml, xlsx, latex, rtf, docx, pdf, html, md, email_html, " +
-                    "slack, discord, jira, confluence, asciidoc, rst, mediawiki, bbcode, textile, orgmode. " +
-                    "Each item in the batch is processed independently — one failure does not stop the rest. " +
-                    "Results include per-item success/error status. " +
-                    "When output_dir is provided, files are saved to disk in subdirectories per input document. " +
-                    "Without output_dir, text format results are returned inline; binary formats return base64.",
-                inputSchema: {
-                    type: "object" as const,
-                    properties: {
-                        items: {
-                            type: "array",
-                            description: "Array of markdown documents to convert. Each item has 'markdown' (required) and 'title' (optional, used for filename and metadata).",
-                            items: {
-                                type: "object",
-                                properties: {
-                                    markdown: { type: "string", description: "The markdown content to convert" },
-                                    title: { type: "string", description: "Document title (used for filename and metadata). Defaults to 'document'" },
-                                },
-                                required: ["markdown"],
-                            },
-                        },
-                        formats: {
-                            type: "array",
-                            description: "Array of target format IDs. Valid values: txt, csv, json, xml, xlsx, latex, rtf, docx, pdf, html, md, email_html, slack, discord, jira, confluence, asciidoc, rst, mediawiki, bbcode, textile, orgmode",
-                            items: { type: "string" },
-                        },
-                        output_dir: {
-                            type: "string",
-                            description: "Optional base directory to save converted files. Files saved as: {output_dir}/{title}/{title}.{ext}. If omitted, results are returned inline.",
-                        },
-                    },
-                    required: ["items", "formats"],
-                },
-                annotations: {
-                    title: "Batch Convert Markdown",
-                    readOnlyHint: false,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                },
-            },
+            batchTool,
         ],
     };
 });
@@ -1009,7 +867,7 @@ server.setRequestHandler(GetPromptRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
 
     if (name === "convert-document") {
-        const format = args?.format || "pdf";
+        const format = (args?.format || "pdf").toLowerCase();
         const markdown = args?.markdown || "";
         return {
             description: `Convert Markdown to ${format.toUpperCase()}`,
@@ -1018,7 +876,7 @@ server.setRequestHandler(GetPromptRequestSchema, async (request) => {
                     role: "user" as const,
                     content: {
                         type: "text" as const,
-                        text: `Please convert the following Markdown document to ${format.toUpperCase()} format using the convert_to_${format} tool.\n\n${markdown}`,
+                        text: `Please convert the following Markdown document to ${format.toUpperCase()} format using the convert_to_${format === "png" ? "image" : format} tool.\n\n${markdown}`,
                     },
                 },
             ],
@@ -1174,6 +1032,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
                             ],
                             total: 23,
                             special_tools: [
+                                { name: batchTool.name, description: batchTool.description },
                                 { name: "harmonize_markdown", description: "Normalize Markdown formatting without changing content" },
                                 { name: "generate_html", description: "Generate HTML string without file I/O (read-only)" },
                             ],
@@ -1220,7 +1079,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
                         "",
                         "For data extraction:",
                         "  - CSV  — Lightweight tabular data from Markdown tables",
-                        "  - XLSX — Full Excel workbook with formatted tables",
+                        "  - XLSX — Excel workbook with tables and surrounding text",
                         "  - JSON — Machine-readable structured representation",
                         "  - XML  — XML-based data interchange",
                         "",
@@ -1279,542 +1138,12 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 });
 
 // ── Tool execution ───────────────────────────────────────────────────
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    try {
-        const { name, arguments: args } = request.params;
-        const markdown = (args as any).markdown;
-        const outputPath = (args as any).output_path;
-
-        // Tools that don't require the markdown parameter
-        const noMarkdownTools = ['html_to_markdown'];
-        if (!markdown && !noMarkdownTools.includes(name)) {
-            throw new Error("Markdown content is required");
-        }
-
-        // Guard against oversized inputs to prevent runaway memory/CPU usage.
-        // 10 MB is plenty for book-length Markdown; increase here if you hit a
-        // legitimate limit for your use case.
-        const MAX_INPUT_BYTES = 10 * 1024 * 1024;
-        const inputToCheck = markdown ?? (args as any).html ?? '';
-        if (Buffer.byteLength(inputToCheck, 'utf8') > MAX_INPUT_BYTES) {
-            throw new Error(`Input too large: content exceeds the ${Math.round(MAX_INPUT_BYTES / (1024 * 1024))} MB limit. Please split the document into smaller sections.`);
-        }
-
-        if (name === "harmonize_markdown") {
-            const file = await unified()
-                .use(remarkParse)
-                .use(remarkGfm)
-                .use(remarkMath)
-                .use(remarkStringify, {
-                    bullet: '-',
-                    fence: '`',
-                    fences: true,
-                    incrementListMarker: true,
-                    listItemIndent: 'one',
-                })
-                .process(markdown);
-            return handleOutput(String(file), outputPath);
-        }
-
-        if (name === "convert_to_txt") {
-            const txt = cleanMarkdownText(markdown);
-            return handleOutput(txt, outputPath);
-        }
-
-        if (name === "convert_to_rtf") {
-            const rtf = parseMarkdownToRTF(markdown);
-            return handleOutput(rtf, outputPath);
-        }
-
-        if (name === "convert_to_latex") {
-            const latex = parseMarkdownToLaTeX(markdown);
-            return handleOutput(latex, outputPath);
-        }
-
-        if (name === "convert_to_docx") {
-            const { elements, footnotes } = parseMarkdownToDocx(markdown);
-            const docOptions: any = {
-                sections: [{ children: elements }]
-            };
-            if (Object.keys(footnotes).length > 0) {
-                docOptions.footnotes = footnotes;
-            }
-            const doc = new ((await import("docx")).Document)(docOptions);
-            const buffer = await Packer.toBuffer(doc);
-            return handleOutput(buffer, outputPath, {
-                format: 'docx',
-                description: 'Microsoft Word document generated from Markdown'
-            });
-        }
-
-        if (name === "convert_to_csv") {
-            const csv = generateCSV(markdown);
-            return handleOutput(csv, outputPath);
-        }
-
-        if (name === "convert_to_json") {
-            const title = (args as any).title || "document";
-            const json = generateJSON(markdown, title);
-            return handleOutput(json, outputPath);
-        }
-
-        if (name === "convert_to_xml") {
-            const title = (args as any).title || "document";
-            const xml = generateXML(markdown, title);
-            return handleOutput(xml, outputPath);
-        }
-
-        if (name === "convert_to_xlsx") {
-            const buffer = generateXLSXIndex(markdown);
-            return handleOutput(buffer, outputPath, {
-                format: 'xlsx',
-                description: 'Microsoft Excel spreadsheet generated from Markdown tables'
-            });
-        }
-
-        if (name === "convert_to_html" || name === "convert_to_pdf" || name === "convert_to_image") {
-            const htmlProcessor = unified()
-                .use(remarkParse)
-                .use(remarkGfm)
-                // @ts-ignore
-                .use(remarkRehype)
-                // @ts-ignore
-                .use(rehypeKatex)
-                // @ts-ignore
-                .use(rehypeStringify);
-
-            const htmlFile = await htmlProcessor.process(markdown);
-
-            const htmlDoc = `<!DOCTYPE html>
-        <html>
-        <head>
-            <meta charset="utf-8">
-            <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous">
-            <style>
-                body { font-family: system-ui, -apple-system, sans-serif; padding: 40px; line-height: 1.6; max-width: 800px; margin: 0 auto; background: white; color: black; }
-                img { max-width: 100%; }
-                pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
-                table { border-collapse: collapse; width: 100%; margin: 1em 0; }
-                th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
-                th { background-color: #f2f2f2; }
-            </style>
-        </head>
-        <body>${String(htmlFile)}</body>
-        </html>`;
-
-            if (name === "convert_to_html") {
-                return handleOutput(htmlDoc, outputPath);
-            }
-
-            const browser = await puppeteer.launch({ headless: true, executablePath: await findChrome() });
-            try {
-                const page = await browser.newPage();
-                await page.setContent(htmlDoc);
-
-                let resultBuffer: Buffer;
-
-                if (name === "convert_to_pdf") {
-                    resultBuffer = await page.pdf({ format: 'A4' }) as Buffer;
-                    return handleOutput(resultBuffer, outputPath, {
-                        format: 'pdf',
-                        description: 'PDF document generated from Markdown via Puppeteer'
-                    });
-                } else {
-                    const screenshot = await page.screenshot({ fullPage: true, encoding: 'binary' });
-                    resultBuffer = screenshot as Buffer;
-                    return handleOutput(resultBuffer, outputPath, {
-                        format: 'png',
-                        description: 'PNG image screenshot of the rendered Markdown'
-                    });
-                }
-            } finally {
-                await browser.close();
-            }
-        }
-
-        // New tools: convert_to_md and generate_html
-        if (name === "convert_to_md") {
-            const shouldHarmonize = (args as any).harmonize;
-            let result = markdown;
-            if (shouldHarmonize) {
-                const file = await unified()
-                    .use(remarkParse)
-                    .use(remarkGfm)
-                    .use(remarkMath)
-                    .use(remarkStringify, {
-                        bullet: '-',
-                        fence: '`',
-                        fences: true,
-                        incrementListMarker: true,
-                        listItemIndent: 'one',
-                    })
-                    .process(markdown);
-                result = String(file);
-            }
-            return handleOutput(result, outputPath);
-        }
-
-        if (name === "generate_html") {
-            const title = (args as any).title || 'Document';
-            const htmlProcessor = unified()
-                .use(remarkParse)
-                .use(remarkGfm)
-                // @ts-ignore
-                .use(remarkRehype)
-                // @ts-ignore
-                .use(rehypeKatex)
-                // @ts-ignore
-                .use(rehypeStringify);
-
-            const htmlFile = await htmlProcessor.process(markdown);
-
-            const htmlDoc = `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${title}</title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
-    <style>
-        body { font-family: system-ui, -apple-system, sans-serif; max-width: 800px; margin: 40px auto; padding: 20px; line-height: 1.6; color: #1a1a1a; }
-        h1, h2, h3 { color: #111; margin-top: 2em; }
-        pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; }
-        code { font-family: monospace; background: #eee; padding: 2px 4px; border-radius: 3px; }
-        table { border-collapse: collapse; width: 100%; margin: 1em 0; }
-        th, td { border: 1px solid #ddd; padding: 12px; text-align: left; }
-        th { background: #f8f8f8; }
-        blockquote { border-left: 4px solid #ddd; margin: 0; padding-left: 1em; color: #666; }
-    </style>
-</head>
-<body>${String(htmlFile)}</body>
-</html>`;
-            return { content: [{ type: "text", text: htmlDoc }] };
-        }
-
-        // ── Platform converter handlers ──
-        if (name === "convert_to_slack") {
-            return handleOutput(markdownToSlack(markdown), outputPath);
-        }
-        if (name === "convert_to_discord") {
-            return handleOutput(markdownToDiscord(markdown), outputPath);
-        }
-        if (name === "convert_to_jira") {
-            return handleOutput(markdownToJira(markdown), outputPath);
-        }
-        if (name === "convert_to_confluence") {
-            return handleOutput(markdownToConfluence(markdown), outputPath);
-        }
-        if (name === "convert_to_asciidoc") {
-            return handleOutput(markdownToAsciiDoc(markdown), outputPath);
-        }
-        if (name === "convert_to_rst") {
-            return handleOutput(markdownToRST(markdown), outputPath);
-        }
-        if (name === "convert_to_mediawiki") {
-            return handleOutput(markdownToMediaWiki(markdown), outputPath);
-        }
-        if (name === "convert_to_bbcode") {
-            return handleOutput(markdownToBBCode(markdown), outputPath);
-        }
-        if (name === "convert_to_textile") {
-            return handleOutput(markdownToTextile(markdown), outputPath);
-        }
-        if (name === "convert_to_orgmode") {
-            return handleOutput(markdownToOrgMode(markdown), outputPath);
-        }
-
-        // ── Email HTML handler ──
-        if (name === "convert_to_email_html") {
-            const emailHtml = await markdownToEmailHtml(markdown);
-            return handleOutput(emailHtml, outputPath);
-        }
-
-        // ── Import handler ──
-        if (name === "html_to_markdown") {
-            const html = (args as any).html;
-            if (!html) throw new Error("HTML content is required");
-            const md = htmlToMarkdown(html);
-            return handleOutput(md, outputPath);
-        }
-
-        // ── Repair / Lint handlers ──
-        if (name === "repair_markdown") {
-            const repaired = repairMarkdown(markdown);
-            return handleOutput(repaired, outputPath);
-        }
-        if (name === "lint_markdown") {
-            const issues = lintMarkdown(markdown);
-            return {
-                content: [{ type: "text", text: JSON.stringify(issues, null, 2) }],
-            };
-        }
-
-        // ── Analysis handlers ──
-        if (name === "extract_code_blocks") {
-            const blocks = extractCodeBlocks(markdown);
-            return {
-                content: [{ type: "text", text: JSON.stringify(blocks, null, 2) }],
-            };
-        }
-        if (name === "extract_links") {
-            const links = extractLinks(markdown);
-            return {
-                content: [{ type: "text", text: JSON.stringify(links, null, 2) }],
-            };
-        }
-        if (name === "generate_toc") {
-            const maxDepth = (args as any).max_depth || 6;
-            const toc = generateTOC(markdown, maxDepth);
-            return handleOutput(toc, outputPath);
-        }
-        if (name === "analyze_document") {
-            const stats = analyzeDocument(markdown);
-            return {
-                content: [{ type: "text", text: JSON.stringify(stats, null, 2) }],
-            };
-        }
-        if (name === "extract_structure") {
-            const structure = extractStructure(markdown);
-            return {
-                content: [{ type: "text", text: JSON.stringify(structure, null, 2) }],
-            };
-        }
-
-        // ── Batch conversion handler ──
-        if (name === "batch_convert") {
-            const items: Array<{ markdown: string; title?: string }> = (args as any).items;
-            const formats: string[] = (args as any).formats;
-            const outputDir: string | undefined = (args as any).output_dir;
-
-            if (!items || !Array.isArray(items) || items.length === 0) {
-                throw new Error("'items' must be a non-empty array of objects with 'markdown' field");
-            }
-            if (!formats || !Array.isArray(formats) || formats.length === 0) {
-                throw new Error("'formats' must be a non-empty array of format strings");
-            }
-
-            const results: Array<{
-                title: string;
-                format: string;
-                success: boolean;
-                file_path?: string;
-                file_size_bytes?: number;
-                content?: string;
-                error?: string;
-            }> = [];
-            let successful = 0;
-            let failed = 0;
-
-            // Format extension mapping
-            const FORMAT_EXT: Record<string, string> = {
-                txt: 'txt', csv: 'csv', json: 'json', xml: 'xml', xlsx: 'xlsx',
-                latex: 'tex', rtf: 'rtf', docx: 'docx', pdf: 'pdf', html: 'html',
-                md: 'md', email_html: 'html',
-                slack: 'txt', discord: 'txt', jira: 'txt', confluence: 'txt',
-                asciidoc: 'adoc', rst: 'rst', mediawiki: 'txt', bbcode: 'txt',
-                textile: 'txt', orgmode: 'org',
-            };
-
-            // Pre-launch browser if any PDF conversions are needed
-            let browser: any = null;
-            let browserLaunchError: string | null = null;
-            const needsBrowser = formats.includes('pdf');
-            if (needsBrowser) {
-                try {
-                    browser = await puppeteer.launch({ headless: true, executablePath: await findChrome() });
-                } catch (err: any) {
-                    // Capture the root cause so per-item PDF failures surface a helpful message
-                    browserLaunchError = err?.message || String(err);
-                }
-            }
-
-            try {
-                for (const item of items) {
-                    const md = item.markdown;
-                    const title = item.title || 'document';
-
-                    if (!md) {
-                        for (const fmt of formats) {
-                            results.push({ title, format: fmt, success: false, error: 'Missing markdown content' });
-                            failed++;
-                        }
-                        continue;
-                    }
-
-                    for (const fmt of formats) {
-                        try {
-                            let content: string | Buffer;
-                            let isBinary = false;
-                            const ext = FORMAT_EXT[fmt] || fmt;
-
-                            switch (fmt) {
-                                case 'txt':
-                                    content = cleanMarkdownText(md);
-                                    break;
-                                case 'csv':
-                                    content = generateCSV(md);
-                                    break;
-                                case 'json':
-                                    content = generateJSON(md, title);
-                                    break;
-                                case 'xml':
-                                    content = generateXML(md, title);
-                                    break;
-                                case 'latex':
-                                    content = parseMarkdownToLaTeX(md);
-                                    break;
-                                case 'rtf':
-                                    content = parseMarkdownToRTF(md);
-                                    break;
-                                case 'html': {
-                                    const htmlProcessor = unified()
-                                        .use(remarkParse).use(remarkGfm)
-                                        // @ts-ignore
-                                        .use(remarkRehype)
-                                        // @ts-ignore
-                                        .use(rehypeKatex)
-                                        // @ts-ignore
-                                        .use(rehypeStringify);
-                                    const htmlFile = await htmlProcessor.process(md);
-                                    content = `<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous">
-<style>body { font-family: system-ui, -apple-system, sans-serif; padding: 40px; line-height: 1.6; max-width: 800px; margin: 0 auto; background: white; color: black; } img { max-width: 100%; } pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; margin: 1em 0; } th, td { border: 1px solid #ddd; padding: 8px; text-align: left; } th { background-color: #f2f2f2; }</style>
-</head><body>${String(htmlFile)}</body></html>`;
-                                    break;
-                                }
-                                case 'md': {
-                                    content = md;
-                                    break;
-                                }
-                                case 'email_html': {
-                                    content = await markdownToEmailHtml(md);
-                                    break;
-                                }
-                                case 'docx': {
-                                    const { elements, footnotes } = parseMarkdownToDocx(md);
-                                    const docOptions: any = { sections: [{ children: elements }] };
-                                    if (Object.keys(footnotes).length > 0) {
-                                        docOptions.footnotes = footnotes;
-                                    }
-                                    const doc = new ((await import("docx")).Document)(docOptions);
-                                    content = await Packer.toBuffer(doc);
-                                    isBinary = true;
-                                    break;
-                                }
-                                case 'xlsx': {
-                                    content = generateXLSXIndex(md);
-                                    isBinary = true;
-                                    break;
-                                }
-                                case 'pdf': {
-                                    if (!browser) {
-                                        throw new Error(
-                                            browserLaunchError
-                                                ? `Browser launch failed — cannot generate PDF. Cause: ${browserLaunchError}`
-                                                : 'Browser launch failed — cannot generate PDF. Ensure Chrome/Chromium is installed.'
-                                        );
-                                    }
-                                    const htmlProcessor = unified()
-                                        .use(remarkParse).use(remarkGfm)
-                                        // @ts-ignore
-                                        .use(remarkRehype)
-                                        // @ts-ignore
-                                        .use(rehypeKatex)
-                                        // @ts-ignore
-                                        .use(rehypeStringify);
-                                    const htmlFile = await htmlProcessor.process(md);
-                                    const htmlDoc = `<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous">
-<style>body { font-family: system-ui, -apple-system, sans-serif; padding: 40px; line-height: 1.6; max-width: 800px; margin: 0 auto; background: white; color: black; } img { max-width: 100%; } pre { background: #f4f4f4; padding: 15px; border-radius: 5px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; margin: 1em 0; } th, td { border: 1px solid #ddd; padding: 8px; text-align: left; } th { background-color: #f2f2f2; }</style>
-</head><body>${String(htmlFile)}</body></html>`;
-                                    const page = await browser.newPage();
-                                    try {
-                                        await page.setContent(htmlDoc);
-                                        content = await page.pdf({ format: 'A4' }) as Buffer;
-                                        isBinary = true;
-                                    } finally {
-                                        await page.close();
-                                    }
-                                    break;
-                                }
-                                // Platform converters
-                                case 'slack': content = markdownToSlack(md); break;
-                                case 'discord': content = markdownToDiscord(md); break;
-                                case 'jira': content = markdownToJira(md); break;
-                                case 'confluence': content = markdownToConfluence(md); break;
-                                case 'asciidoc': content = markdownToAsciiDoc(md); break;
-                                case 'rst': content = markdownToRST(md); break;
-                                case 'mediawiki': content = markdownToMediaWiki(md); break;
-                                case 'bbcode': content = markdownToBBCode(md); break;
-                                case 'textile': content = markdownToTextile(md); break;
-                                case 'orgmode': content = markdownToOrgMode(md); break;
-                                default:
-                                    throw new Error(`Unsupported format: ${fmt}`);
-                            }
-
-                            // Handle output
-                            if (outputDir) {
-                                const dirPath = path.join(outputDir, title);
-                                const filePath = path.join(dirPath, `${title}.${ext}`);
-                                await fs.mkdir(dirPath, { recursive: true });
-                                await fs.writeFile(filePath, content);
-                                const stats = await fs.stat(filePath);
-                                results.push({
-                                    title, format: fmt, success: true,
-                                    file_path: filePath, file_size_bytes: stats.size,
-                                });
-                            } else if (isBinary) {
-                                const buf = Buffer.isBuffer(content) ? content : Buffer.from(content);
-                                results.push({
-                                    title, format: fmt, success: true,
-                                    file_size_bytes: buf.length,
-                                    content: buf.toString('base64').substring(0, 1000) + (buf.toString('base64').length > 1000 ? '...' : ''),
-                                });
-                            } else {
-                                results.push({
-                                    title, format: fmt, success: true,
-                                    content: content as string,
-                                });
-                            }
-                            successful++;
-                        } catch (convErr: any) {
-                            results.push({ title, format: fmt, success: false, error: convErr.message });
-                            failed++;
-                        }
-                    }
-                }
-            } finally {
-                if (browser) {
-                    await browser.close();
-                }
-            }
-
-            const summary = {
-                total_conversions: successful + failed,
-                successful,
-                failed,
-                items_processed: items.length,
-                formats_requested: formats.length,
-            };
-
-            return {
-                content: [{
-                    type: "text",
-                    text: JSON.stringify({ summary, results }, null, 2),
-                }],
-            };
-        }
-
-        throw new Error(`Unknown tool: ${name}`);
-    } catch (error: any) {
-        return {
-            content: [{ type: "text", text: `Error: ${error.message}` }],
-            isError: true,
-        };
-    }
-});
+server.setRequestHandler(CallToolRequestSchema, ({ params }) =>
+    callTool(params.name, params.arguments, {
+        getBrowser: async () => puppeteer.launch({ headless: true, executablePath: await findChrome() }),
+        default_title: 'document',
+        max_input_bytes: 10 * 1024 * 1024,
+    }));
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

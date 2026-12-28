@@ -1,6 +1,6 @@
+import { escapeText } from 'entities';
 import JSZip from 'jszip';
-import { jsPDF } from 'jspdf';
-import { toPng } from 'html-to-image';
+import { capturePdf } from './capture';
 import { Document, Packer, AlignmentType } from 'docx';
 import {
   parseMarkdownToRTF,
@@ -126,8 +126,7 @@ async function convertSingle(content: string, filename: string, formatId: string
       return new Blob([generateXML(content, basename)], { type: 'application/xml;charset=utf-8' });
 
     case 'xlsx': {
-      const buffer = generateXLSXIndex(content);
-      const arr = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength) as ArrayBuffer;
+      const arr = generateXLSXIndex(content);
       return new Blob([arr], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     }
 
@@ -146,12 +145,7 @@ ${processed}
     }
 
     case 'rtf': {
-      const rtfHeader = "{\\rtf1\\ansi\\ansicpg1252\\deff0\\nouicompat\n" +
-        "{\\fonttbl{\\f0\\fnil\\fcharset0 Calibri;}{\\f1\\fnil\\fcharset0 Consolas;}{\\f2\\fnil\\fcharset0 Cambria Math;}}\n" +
-        "{\\colortbl ;\\red0\\green0\\blue0;\\red102\\green102\\blue102;\\red240\\green240\\blue240;\\red79\\green70\\blue229;\\red229\\green231\\blue235;\\red204\\green204\\blue204;}\n" +
-        "\\viewkind4\\uc1\\f0\\fs24 ";
-      const rtfContent = parseMarkdownToRTF(content);
-      return new Blob([rtfHeader + rtfContent + "}"], { type: 'application/rtf' });
+      return new Blob([parseMarkdownToRTF(content)], { type: 'application/rtf' });
     }
 
     case 'html': {
@@ -161,7 +155,7 @@ ${processed}
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${basename}</title>
+    <title>${escapeText(basename)}</title>
     <style>
         body { font-family: system-ui, -apple-system, sans-serif; max-width: 800px; margin: 40px auto; padding: 20px; line-height: 1.6; color: #1a1a1a; }
         h1, h2, h3 { color: #111; margin-top: 2em; }
@@ -180,14 +174,12 @@ ${processed}
 
     case 'docx': {
       const { elements, footnotes } = parseMarkdownToDocx(content);
-      const docOptions: any = {
+      const docOptions: ConstructorParameters<typeof Document>[0] = {
+        footnotes,
         styles: { paragraphStyles: [{ id: 'Normal', name: 'Normal', run: { font: 'Calibri', size: 24 }, paragraph: { spacing: { line: 276 } } }] },
         numbering: { config: [{ reference: 'default-numbering', levels: [{ level: 0, format: 'decimal', text: '%1.', alignment: AlignmentType.START, style: { paragraph: { indent: { left: 720, hanging: 360 } } } }] }] },
         sections: [{ properties: { page: { margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 } } }, children: elements }],
       };
-      if (Object.keys(footnotes).length > 0) {
-        docOptions.footnotes = footnotes;
-      }
       const doc = new Document(docOptions);
       return await Packer.toBlob(doc);
     }
@@ -202,36 +194,12 @@ ${processed}
       const container = document.createElement('div');
       container.className = 'export-sandbox';
       const inner = document.createElement('div');
-      inner.style.cssText = 'width:800px;background:#fff;padding:40px;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#1a1a1a;';
+      inner.style.cssText = 'width:100%;background:#fff;overflow-wrap:anywhere;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#1a1a1a;';
       inner.innerHTML = html;
       container.appendChild(inner);
       document.body.prepend(container);
       try {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        const dataUrl = await toPng(container, {
-          backgroundColor: '#ffffff',
-          quality: 1,
-          pixelRatio: 2,
-          cacheBust: true,
-        });
-        const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-        const imgProps = pdf.getImageProperties(dataUrl);
-        const pageWidth = pdf.internal.pageSize.getWidth();
-        const pageHeight = pdf.internal.pageSize.getHeight();
-        const imgWidth = pageWidth;
-        const imgHeight = (imgProps.height * imgWidth) / imgProps.width;
-        let heightLeft = imgHeight;
-        let position = 0;
-        let p = 0;
-        pdf.addImage(dataUrl, 'PNG', 0, position, imgWidth, imgHeight);
-        heightLeft -= pageHeight;
-        while (heightLeft > 0) {
-          p++;
-          position = -(pageHeight * p);
-          pdf.addPage();
-          pdf.addImage(dataUrl, 'PNG', 0, position, imgWidth, imgHeight);
-          heightLeft -= pageHeight;
-        }
+        const pdf = await capturePdf(container);
         return new Blob([pdf.output('arraybuffer')], { type: 'application/pdf' });
       } finally {
         document.body.removeChild(container);
@@ -291,8 +259,7 @@ export async function executeBatch(
         results: [...results],
       });
 
-      const basename = item.filename.replace(/\.[^.]+$/, '') || item.filename;
-      const outputFilename = getOutputFilename(basename, formatId);
+      const outputFilename = getOutputFilename(item.id, formatId);
 
       try {
         const blob = await convertSingle(item.content, item.filename, formatId);

@@ -1,3 +1,4 @@
+import sanitizeFilename from 'sanitize-filename';
 import { useState, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -36,11 +37,20 @@ const VALID_EXTENSIONS = ['.md', '.markdown', '.txt', '.text'];
 
 // ── Component ────────────────────────────────────────────────────────
 
-interface BatchConverterProps {
-  isDarkMode?: boolean;
+function appendFiles(previous: BatchItem[], incoming: Omit<BatchItem, 'id'>[]): BatchItem[] {
+  const used = new Set(previous.map(file => file.id.toLowerCase()));
+  const additions = incoming.map(file => {
+    const basename = sanitizeFilename(file.filename.replace(/\.[^.]+$/, '').trim(), { replacement: '_' }) || 'document';
+    let id = basename;
+    let counter = 1;
+    while (used.has(id.toLowerCase())) id = `${basename}_${counter++}`;
+    used.add(id.toLowerCase());
+    return { ...file, id };
+  });
+  return [...previous, ...additions];
 }
 
-export function BatchConverter(_props: BatchConverterProps) {
+export function BatchConverter() {
   // Phase management
   const [phase, setPhase] = useState<'select' | 'format' | 'processing' | 'results'>('select');
 
@@ -68,29 +78,14 @@ export function BatchConverter(_props: BatchConverterProps) {
 
   // ── File handling ────────────────────────────────────────────────
 
-  const filesRef = useRef<BatchItem[]>([]);
-  filesRef.current = files;
-
   const addFiles = useCallback(async (fileList: File[]) => {
     const valid = fileList.filter(f =>
       VALID_EXTENSIONS.some(ext => f.name.toLowerCase().endsWith(ext))
     );
-    const newItems: BatchItem[] = [];
-    const existingIds = filesRef.current.map(f => f.id);
-    for (const file of valid) {
-      const content = await file.text();
-      const basename = file.name.replace(/\.[^.]+$/, '') || file.name;
-      let id = basename;
-      let counter = 1;
-      while (existingIds.includes(id) || newItems.some(n => n.id === id)) {
-        id = `${basename}_${counter}`;
-        counter++;
-      }
-      newItems.push({ id, filename: file.name, content });
-    }
-    if (newItems.length > 0) {
-      setFiles(prev => [...prev, ...newItems]);
-    }
+    const incoming = await Promise.all(valid.map(async file => ({
+      filename: file.name, content: await file.text(),
+    })));
+    setFiles(prev => appendFiles(prev, incoming));
   }, []);
 
   const removeFile = (id: string) => {
@@ -126,13 +121,7 @@ export function BatchConverter(_props: BatchConverterProps) {
   const handleAddPaste = () => {
     if (!pasteContent.trim() || !pasteName.trim()) return;
     const basename = pasteName.replace(/\.[^.]+$/, '').trim() || 'untitled';
-    let id = basename;
-    let counter = 1;
-    while (files.some(f => f.id === id)) {
-      id = `${basename}_${counter}`;
-      counter++;
-    }
-    setFiles(prev => [...prev, { id, filename: `${basename}.md`, content: pasteContent }]);
+    setFiles(prev => appendFiles(prev, [{ filename: `${basename}.md`, content: pasteContent }]));
     setPasteName('');
     setPasteContent('');
     setShowPasteInput(false);
@@ -510,15 +499,14 @@ export function BatchConverter(_props: BatchConverterProps) {
             {/* Summary */}
             <div className="text-center mb-6">
               <div className="text-2xl font-bold mb-1" style={{ color: 'var(--text-primary)' }}>
-                {failCount === 0 ? '✅' : '⚠️'} Batch Complete
+                {results.length < totalConversions ? 'Batch cancelled' : failCount ? '⚠️ Batch complete' : '✅ Batch complete'}
               </div>
               <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
                 <span className="text-emerald-500 font-semibold">{successCount}</span> successful
                 {failCount > 0 && (
                   <>, <span className="text-red-400 font-semibold">{failCount}</span> failed</>
                 )}
-                {' '}out of {results.length} conversions
-                {cancelRef.current && <span className="ml-1">(cancelled early)</span>}
+                {' '}out of {totalConversions} conversions
               </p>
             </div>
 

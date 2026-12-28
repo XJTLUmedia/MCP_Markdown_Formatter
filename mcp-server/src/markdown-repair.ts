@@ -25,7 +25,7 @@ export function repairMarkdown(md: string): string {
 
 // Fix unclosed or mismatched code fences
 export function repairCodeFences(md: string): string {
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     const result: string[] = [];
     let inFence = false;
     let fenceChar = '`';
@@ -66,7 +66,7 @@ export function repairCodeFences(md: string): string {
 
 // Fix broken tables (mismatched columns, missing separators)
 export function repairBrokenTables(md: string): string {
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     const result: string[] = [];
     let i = 0;
 
@@ -137,7 +137,7 @@ function repairTableBlock(lines: string[]): string[] {
 // Fix stray emphasis markers (* or _ at start/end without matching)
 export function repairStrayMarkers(md: string): string {
     // Walk line-by-line but skip fenced code blocks entirely so we don't mutate code content.
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     let inFence = false;
     for (let i = 0; i < lines.length; i++) {
         if (/^(```|~~~)/.test(lines[i].trim())) {
@@ -186,7 +186,7 @@ export function repairHeadings(md: string): string {
 
 // Fix inconsistent list indentation
 export function repairListIndentation(md: string): string {
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     const result: string[] = [];
 
     for (const line of lines) {
@@ -228,7 +228,7 @@ export function repairBrokenTaskLists(md: string): string {
 export function normalizeWhitespace(md: string): string {
     let out = md;
     // Remove trailing whitespace (except intentional line breaks: 2+ spaces)
-    out = out.replace(/([^ \n]) +$/gm, '$1');
+    out = out.replace(/([^ \n]) $/gm, '$1');
     // Collapse 3+ blank lines to 2
     out = out.replace(/\n{4,}/g, '\n\n\n');
     // Ensure file ends with single newline
@@ -239,7 +239,7 @@ export function normalizeWhitespace(md: string): string {
 // ── Markdown Linting ─────────────────────────────────────────────────
 export function lintMarkdown(md: string): LintIssue[] {
     const issues: LintIssue[] = [];
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     let inCodeBlock = false;
 
     for (let i = 0; i < lines.length; i++) {
@@ -263,7 +263,7 @@ export function lintMarkdown(md: string): LintIssue[] {
         }
 
         // Trailing whitespace
-        if (/\S +$/.test(line) && !/  $/.test(line)) {
+        if (/\S +$/.test(line) && !/ {2}$/.test(line)) {
             issues.push({
                 line: lineNum, column: line.length, severity: 'warning',
                 rule: 'trailing-whitespace', message: 'Trailing whitespace',

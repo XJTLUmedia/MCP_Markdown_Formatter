@@ -189,8 +189,8 @@ function App() {
     try {
       exportAsCSV(input, 'data');
       showExportSuccess('.csv');
-    } catch (err: any) {
-      setExportMessage(`❌ ${err?.message || 'CSV export failed'}`);
+    } catch (err) {
+      setExportMessage(`❌ ${err instanceof Error ? err.message : 'CSV export failed'}`);
       setTimeout(() => setExportMessage(''), 3000);
     }
   };
@@ -218,8 +218,8 @@ function App() {
     try {
       exportAsXLSX(input, 'data');
       showExportSuccess('.xlsx');
-    } catch (err: any) {
-      setExportMessage(`❌ ${err?.message || 'XLSX export failed'}`);
+    } catch (err) {
+      setExportMessage(`❌ ${err instanceof Error ? err.message : 'XLSX export failed'}`);
       setTimeout(() => setExportMessage(''), 3000);
     }
   };
@@ -336,7 +336,7 @@ function App() {
         </div>
 
         {appMode === 'batch' ? (
-          <BatchConverter isDarkMode={isDarkMode} />
+          <BatchConverter />
         ) : (
         <>
         {/* Main Workspace Card */}

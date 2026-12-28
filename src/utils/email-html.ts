@@ -38,14 +38,11 @@ export async function markdownToEmailHtml(md: string): Promise<string> {
     }
 
     // First convert to basic HTML
-    // Cast plugins to `any` to work around unified's strict plugin generic types
-    // (remark-rehype's output type and rehype-stringify's input type don't align in the
-    // current @types versions; the runtime chain is correct).
     const htmlFile = await unified()
         .use(remarkParse)
         .use(remarkGfm)
-        .use(remarkRehype as any)
-        .use(rehypeStringify as any)
+        .use(remarkRehype)
+        .use(rehypeStringify)
         .process(processed);
 
     let html = String(htmlFile);
@@ -98,7 +95,7 @@ function inlineEmailStyles(html: string): string {
     out = out.replace(/<h6([^>]*)>/gi, '<h6$1 style="font-family:Arial,Helvetica,sans-serif;font-size:14px;font-weight:bold;color:#555555;margin:12px 0 6px 0;line-height:1.3;">');
 
     // Paragraphs
-    out = out.replace(/<p([^>]*)>/gi, '<p$1 style="margin:0 0 16px 0;font-size:16px;line-height:1.6;color:#333333;">');
+    out = out.replace(/<p\b([^>]*)>/gi, '<p$1 style="margin:0 0 16px 0;font-size:16px;line-height:1.6;color:#333333;">');
 
     // Links
     out = out.replace(/<a([^>]*?)>/gi, '<a$1 style="color:#0066cc;text-decoration:underline;">');
@@ -115,7 +112,7 @@ function inlineEmailStyles(html: string): string {
 
     // Tables
     out = out.replace(/<table([^>]*)>/gi, '<table$1 style="border-collapse:collapse;width:100%;margin:16px 0;border:1px solid #dddddd;">');
-    out = out.replace(/<th([^>]*)>/gi, '<th$1 style="border:1px solid #dddddd;padding:10px 12px;text-align:left;background-color:#f8f8f8;font-weight:bold;font-size:14px;">');
+    out = out.replace(/<th\b([^>]*)>/gi, '<th$1 style="border:1px solid #dddddd;padding:10px 12px;text-align:left;background-color:#f8f8f8;font-weight:bold;font-size:14px;">');
     out = out.replace(/<td([^>]*)>/gi, '<td$1 style="border:1px solid #dddddd;padding:10px 12px;text-align:left;font-size:14px;">');
 
     // Blockquotes

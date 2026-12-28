@@ -5,6 +5,6 @@
   ],
   "name": "AI Answer Copier — Markdown MCP Server",
   "description": "MCP Server with 34 tools: batch convert multiple markdown documents across 22 formats in one call; convert Markdown to PDF, DOCX, HTML, LaTeX, CSV, JSON, XML, XLSX, RTF, PNG, Email HTML, Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode; plus HTML import, markdown repair, lint, and document analysis. Built for educators and developers.",
-  "repository": "https://github.com/XJTLUmedia/AI_answer_copier",
+  "repository": "https://github.com/XJTLUmedia/MCP_Markdown_Formatter",
   "homepage": "https://ai-answer-copier.vercel.app"
 }

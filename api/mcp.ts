@@ -8,59 +8,16 @@ import {
     ListResourceTemplatesRequestSchema,
     ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { unified } from 'unified';
-import remarkParse from 'remark-parse';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import remarkStringify from 'remark-stringify';
-import remarkRehype from 'remark-rehype';
-import rehypeKatex from 'rehype-katex';
-import rehypeStringify from 'rehype-stringify';
-import * as fs from 'fs/promises';
-import * as path from 'path';
-import {
-    parseMarkdownToRTF,
-    parseMarkdownToDocx,
-    parseMarkdownToLaTeX,
-    generateCSV,
-    generateJSON,
-    generateXML,
-    generateXLSXIndex,
-    cleanMarkdownText
-} from "../mcp-server/src/core-exports.js";
-import {
-    markdownToSlack,
-    markdownToDiscord,
-    markdownToJira,
-    markdownToConfluence,
-    markdownToAsciiDoc,
-    markdownToRST,
-    markdownToMediaWiki,
-    markdownToBBCode,
-    markdownToTextile,
-    markdownToOrgMode,
-} from "../mcp-server/src/platform-converters.js";
-import {
-    repairMarkdown,
-    lintMarkdown,
-} from "../mcp-server/src/markdown-repair.js";
-import {
-    extractCodeBlocks,
-    extractLinks,
-    generateTOC,
-    analyzeDocument,
-    extractStructure,
-} from "../mcp-server/src/document-analysis.js";
-import { htmlToMarkdown } from "../mcp-server/src/html-import.js";
-import { markdownToEmailHtml } from "../mcp-server/src/email-html.js";
-import { Packer } from "docx";
+import { batchTool } from '../mcp-server/src/batch-convert.js';
+import { callTool } from '../mcp-server/src/tool-handler.js';
+import pkg from '../mcp-server/package.json' with { type: 'json' };
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 
 // Setup browser launch helper for Vercel vs Local
 const getBrowser = async () => {
+    const { default: puppeteer } = await import('puppeteer-core');
     if (process.env.VERCEL) {
-        const chromium = (await import('@sparticuz/chromium-min')) as any;
-        const puppeteer = (await import('puppeteer-core')) as any;
+        const { default: chromium } = await import('@sparticuz/chromium-min');
         return puppeteer.launch({
             args: chromium.args,
             defaultViewport: chromium.defaultViewport,
@@ -68,15 +25,15 @@ const getBrowser = async () => {
             headless: chromium.headless,
         });
     } else {
-        const puppeteer = (await import('puppeteer')) as any;
-        return puppeteer.launch({ headless: true });
+        const executablePath = process.env.PUPPETEER_EXECUTABLE_PATH || (await import('puppeteer')).executablePath();
+        return puppeteer.launch({ headless: true, executablePath });
     }
 };
 
 // Instance interface
 interface McpInstance {
     server: Server;
-    transport: any; // StreamableHTTPServerTransport
+    transport: WebStandardStreamableHTTPServerTransport;
     isNew: boolean;
     lastUsed: number;
     config: ServerConfig;
@@ -117,69 +74,19 @@ function cleanupExpiredSessions() {
     }
 }
 
-// Shared setup for all instances
-async function handleOutput(
-    content: string | Buffer,
-    outputPath?: string,
-    options?: { format?: string; sizeBytes?: number; description?: string }
-): Promise<{ content: any[], isError?: boolean }> {
-    if (outputPath) {
-        try {
-            await fs.mkdir(path.dirname(outputPath), { recursive: true });
-            await fs.writeFile(outputPath, content);
-            const stats = await fs.stat(outputPath);
-            return {
-                content: [{
-                    type: "text",
-                    text: JSON.stringify({
-                        success: true,
-                        message: `Successfully saved to ${outputPath}`,
-                        file_path: outputPath,
-                        file_size_bytes: stats.size,
-                        format: options?.format || 'unknown'
-                    }, null, 2)
-                }]
-            };
-        } catch (err: any) {
-            return { content: [{ type: "text", text: `Error saving to file: ${err.message}` }], isError: true };
-        }
-    }
-
-    if (Buffer.isBuffer(content)) {
-        const sizeBytes = content.length;
-        const format = options?.format || 'binary';
-        return {
-            content: [{
-                type: "text",
-                text: JSON.stringify({
-                    success: true,
-                    format: format,
-                    file_size_bytes: sizeBytes,
-                    description: options?.description || `Generated ${format.toUpperCase()} binary content`,
-                    hint: `This is a binary file format. To save the file, call this tool again with the 'output_path' parameter.`,
-                    base64_preview: content.toString('base64').substring(0, 100) + '...',
-                    full_base64_length: content.toString('base64').length
-                }, null, 2)
-            }]
-        };
-    } else {
-        return { content: [{ type: "text", text: content }] };
-    }
-}
-
 function setupServerHandlers(server: Server, config: ServerConfig) {
     // --- Shared parameter description constants ---
     const PARAM_MARKDOWN = "The raw Markdown source text to convert. Supports GitHub-Flavored Markdown (tables, task lists, strikethrough) and KaTeX math expressions. Pass the full document content as a string, not a file path.";
     const PARAM_OUTPUT_PATH_TEXT = "Optional. Absolute or relative file path (e.g. './output.txt') where the result will be saved. Parent directories are created automatically. If omitted, the converted text content is returned directly in the response as a string. If provided, the file is written to disk and a JSON summary with { success, file_path, file_size_bytes, format } is returned instead.";
     const PARAM_OUTPUT_PATH_BINARY = (fmt: string) =>
         `Optional. Absolute or relative file path (e.g. './output.${fmt}') where the binary file will be saved. Parent directories are created automatically. If provided, the file is written to disk and a JSON summary with { success, file_path, file_size_bytes, format } is returned. If omitted, a JSON object with { format, file_size_bytes, hint, base64_preview } is returned — the hint will instruct you to call the tool again with output_path to save the file. Binary formats (${fmt.toUpperCase()}) should almost always specify output_path.`;
-    const PARAM_TITLE = "Optional. A document title string. Used as the root element name or document metadata title in the output. Defaults to 'document' if omitted.";
+    const PARAM_TITLE = "Optional document title for metadata. Defaults to 'document' unless configured otherwise.";
 
     // Text-output tool annotations: no file write when output_path is omitted → read-only; with output_path → side effect
     const TEXT_TOOL_ANNOTATIONS = {
         title: undefined as string | undefined,
         readOnlyHint: false,      // can write files when output_path is provided
-        destructiveHint: false,    // overwrites files at output_path without warning
+        destructiveHint: true,     // overwrites files at output_path without warning
         idempotentHint: true,      // same input always produces the same output
         openWorldHint: false,      // does not interact with external services
     };
@@ -187,9 +94,9 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
     const BROWSER_TOOL_ANNOTATIONS = {
         title: undefined as string | undefined,
         readOnlyHint: false,
-        destructiveHint: false,
+        destructiveHint: true,
         idempotentHint: true,
-        openWorldHint: false,      // Puppeteer runs a local headless browser, no network needed for rendering
+        openWorldHint: true,       // Rendered documents may load external images or fonts
     };
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -210,7 +117,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -230,7 +137,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -250,7 +157,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -271,7 +178,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -293,7 +200,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("docx") },
                         },
                         required: ["markdown"],
@@ -317,7 +224,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("pdf") },
                         },
                         required: ["markdown"],
@@ -340,7 +247,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("png") },
                         },
                         required: ["markdown"],
@@ -357,11 +264,11 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "When output_path is omitted, returns the CSV text directly as a string. " +
                         "Returns: CSV text string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                         "Use this for lightweight tabular export or when downstream tools expect CSV. " +
-                        "Prefer convert_to_xlsx for Excel-compatible spreadsheets with multiple sheets, or convert_to_json for structured data.",
+                        "Prefer convert_to_xlsx for Excel-compatible spreadsheets with surrounding text, or convert_to_json for structured data.",
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -371,18 +278,18 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                 {
                     name: "convert_to_json",
                     description:
-                        "Convert Markdown to a structured JSON representation. Parses the document into a JSON object with the document title " +
-                        "as the root key, containing arrays of section objects with headings, paragraphs, lists, code blocks, and tables. " +
+                        "Convert Markdown to JSON with title, export_timestamp, plain text content, " +
+                        "and structured_content, an array of text blocks split on blank lines. " +
                         "Useful for programmatic analysis or feeding structured content into other systems. " +
                         "Side effects: when output_path is provided, writes the JSON to disk (creates parent directories, overwrites existing files). " +
                         "When output_path is omitted, returns the JSON string directly. " +
                         "Returns: JSON string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
-                        "Use this when you need a machine-readable AST-like representation of the Markdown content. " +
+                        "Use this when you need a machine-readable text representation of the Markdown content. " +
                         "Prefer convert_to_xml for XML-based interchange, or convert_to_csv/convert_to_xlsx for tabular data extraction.",
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             title: { type: "string", description: PARAM_TITLE },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
@@ -393,8 +300,8 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                 {
                     name: "convert_to_xml",
                     description:
-                        "Convert Markdown to an XML document. Parses the Markdown into a structured XML tree with a root element named after " +
-                        "the title parameter, containing <section>, <heading>, <paragraph>, <list>, <code>, and <table> elements. " +
+                        "Convert Markdown to XML with a <document> root, <title>, plain text <content>, " +
+                        "and an export timestamp in <metadata>. " +
                         "Produces well-formed XML with an <?xml?> declaration. " +
                         "Side effects: when output_path is provided, writes the XML to disk (creates parent directories, overwrites existing files). " +
                         "When output_path is omitted, returns the XML string directly. " +
@@ -404,8 +311,8 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
-                            title: { type: "string", description: "Optional. The root XML element name and document title. Must be a valid XML element name (no spaces or special characters). Defaults to 'document' if omitted." },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
+                            title: { type: "string", description: PARAM_TITLE },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -416,18 +323,18 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     name: "convert_to_xlsx",
                     description:
                         "Convert Markdown tables to a Microsoft Excel XLSX spreadsheet. Parses GFM pipe-tables from the input " +
-                        "and creates an Excel workbook. Each table becomes a sheet in the workbook. Non-table content is ignored. " +
-                        "If the Markdown contains no tables, produces an empty workbook. " +
+                        "and creates one Document sheet containing table rows and surrounding text. " +
+                        "Non-table blocks appear in the first column. " +
                         "This is a binary format — output_path should almost always be provided. " +
                         "Side effects: when output_path is provided, writes the XLSX binary to disk (creates parent directories, overwrites existing files). " +
                         "When output_path is omitted, returns JSON { format: 'xlsx', file_size_bytes, hint, base64_preview }. " +
                         "Returns: JSON write-confirmation (if output_path set), or JSON binary-guidance object (if omitted). " +
-                        "Use this when you need a full Excel file with formatting. " +
+                        "Use this when you need an editable Excel workbook. " +
                         "Prefer convert_to_csv for lightweight plain-text tabular export, or convert_to_json for structured programmatic access.",
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_BINARY("xlsx") },
                         },
                         required: ["markdown"],
@@ -444,12 +351,12 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "When output_path is omitted, returns the full HTML string directly. " +
                         "Returns: HTML document string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                         "Use this when you need a file saved to disk or when you need the full document. " +
-                        "Prefer generate_html if you only need the HTML string returned directly (no file I/O) and want inline styles without a CDN link. " +
+                        "Prefer generate_html if you only need the HTML string returned directly (no file I/O). " +
                         "Prefer convert_to_pdf for print-ready output, or convert_to_image for a visual snapshot.",
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
                         required: ["markdown"],
@@ -471,7 +378,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
                             harmonize: { type: "boolean", description: "Optional. When true, normalizes Markdown syntax (ATX headers, '-' list markers, fenced code blocks, consistent indentation) before returning or saving. When false or omitted, the Markdown is passed through unchanged. Defaults to false." },
                             output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT },
                         },
@@ -482,9 +389,9 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                 {
                     name: "generate_html",
                     description:
-                        "Generate a complete, self-contained HTML document from Markdown with all styles inlined. " +
+                        "Generate a complete HTML document from Markdown with embedded styles. " +
                         "Renders GFM (tables, task lists, strikethrough) and KaTeX math into a full HTML page with an embedded <style> block " +
-                        "and a KaTeX CSS CDN link. Returns the HTML string directly — no file is written to disk. " +
+                        "and a KaTeX CSS CDN link when math is present. Returns the HTML string directly — no file is written to disk. " +
                         "Side effects: none. This tool is read-only and performs no file I/O. " +
                         "Returns: a complete HTML document string (<!DOCTYPE html>…</html>) with inline styles, ready for rendering in a browser. " +
                         "The optional title parameter sets the <title> tag in the HTML <head> section. " +
@@ -494,8 +401,8 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     inputSchema: {
                         type: "object" as const,
                         properties: {
-                            markdown: { type: "string", description: PARAM_MARKDOWN },
-                            title: { type: "string", description: "Optional. Sets the <title> tag in the HTML document's <head> section. Displayed in browser tabs and bookmarks. Defaults to 'Document' if omitted." },
+                            markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN },
+                            title: { type: "string", description: "Optional. Sets the <title> tag in the HTML document's <head> section. Displayed in browser tabs and bookmarks. Defaults to 'document' unless configured otherwise." },
                         },
                         required: ["markdown"],
                     },
@@ -514,7 +421,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Convert Markdown to Slack mrkdwn format. Transforms bold (**) to single asterisks, italic to underscores, " +
                         "links to Slack <url|text> syntax, and headers to bold text. " +
                         "Use this when pasting formatted content into Slack messages.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to Slack mrkdwn" },
                 },
                 {
@@ -522,7 +429,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to Discord-compatible format. Transforms headers to styled bold/underline text that renders " +
                         "correctly in Discord messages. Code blocks and basic formatting are preserved.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to Discord Markdown" },
                 },
                 {
@@ -530,7 +437,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to JIRA wiki markup. Transforms headers to h1./h2., bold to single asterisks, " +
                         "code blocks to {code} blocks, links to [text|url], and lists to JIRA * and # syntax.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to JIRA Markup" },
                 },
                 {
@@ -538,7 +445,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to Confluence wiki markup. Similar to JIRA but includes Confluence-specific {info}, {note} panels " +
                         "and {code:language=x} syntax.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to Confluence Markup" },
                 },
                 {
@@ -546,7 +453,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to AsciiDoc format. Transforms headers to = syntax, code blocks to ---- delimited blocks, " +
                         "links to url[text] syntax, and images to image::url[alt] directives.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to AsciiDoc" },
                 },
                 {
@@ -554,7 +461,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to reStructuredText (RST) format. Transforms headers to underlined text, " +
                         "code blocks to .. code-block:: directives, and links to RST reference syntax.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to reStructuredText" },
                 },
                 {
@@ -562,7 +469,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to MediaWiki markup. Transforms headers to == syntax, bold to triple quotes, " +
                         "code to <syntaxhighlight> tags, and tables to {| wikitable format.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to MediaWiki" },
                 },
                 {
@@ -570,14 +477,14 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to BBCode format. Transforms formatting to [b], [i], [s], [code], [url], [img] tags. " +
                         "Used for forum posts on phpBB, vBulletin, and similar platforms.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to BBCode" },
                 },
                 {
                     name: "convert_to_textile",
                     description:
                         "Convert Markdown to Textile markup format. Used by Redmine, older versions of Basecamp, and some CMS platforms.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to Textile" },
                 },
                 {
@@ -585,7 +492,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                     description:
                         "Convert Markdown to Emacs Org Mode format. Transforms headers to * syntax, bold to *text*, " +
                         "code blocks to #+BEGIN_SRC/#+END_SRC, and links to [[url][text]] syntax.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to Org Mode" },
                 },
                 {
@@ -594,7 +501,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Convert Markdown to email-optimized HTML with all styles inlined. Produces HTML compatible with " +
                         "Outlook, Gmail, Apple Mail, and other email clients. No external CSS dependencies. " +
                         "Wraps content in a responsive email table layout.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: PARAM_MARKDOWN }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Convert to Email HTML" },
                 },
                 // ── Import tools ──
@@ -604,7 +511,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Convert HTML to Markdown. Performs round-trip import of HTML content back to Markdown format. " +
                         "Handles headings, tables, lists, code blocks, links, images, and inline formatting. " +
                         "Useful for importing web content or converting HTML emails to Markdown.",
-                    inputSchema: { type: "object" as const, properties: { html: { type: "string", description: "The HTML content to convert to Markdown. Can be a full HTML document or a fragment." }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["html"] },
+                    inputSchema: { type: "object" as const, properties: { html: { type: "string", minLength: 1, description: "The HTML content to convert to Markdown. Can be a full HTML document or a fragment." }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["html"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Import HTML to Markdown" },
                 },
                 // ── Repair / Lint tools ──
@@ -614,7 +521,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Repair broken Markdown from LLM output or copy-paste. Fixes unclosed code fences, broken tables " +
                         "(mismatched columns, missing separators), stray emphasis markers, missing heading spaces, " +
                         "inconsistent list indentation, broken links, and excessive whitespace.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The potentially broken Markdown text to repair." }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The potentially broken Markdown text to repair." }, output_path: { type: "string", description: PARAM_OUTPUT_PATH_TEXT } }, required: ["markdown"] },
                     annotations: { ...TEXT_TOOL_ANNOTATIONS, title: "Repair Broken Markdown" },
                 },
                 {
@@ -624,7 +531,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "each with line number, column, severity (error/warning/info), rule name, message, and fixable flag. " +
                         "Checks for: missing heading spaces, trailing whitespace, inconsistent list markers, hard tabs, " +
                         "multiple blank lines, bare URLs, unclosed emphasis, and unclosed code fences.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The Markdown text to lint." } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The Markdown text to lint." } }, required: ["markdown"] },
                     annotations: { title: "Lint Markdown", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 },
                 // ── Analysis tools ──
@@ -634,7 +541,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Extract all code blocks from a Markdown document. Returns a JSON array of code blocks, " +
                         "each with language, code content, and start/end line numbers. " +
                         "Useful for extracting code snippets from LLM responses or documentation.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The Markdown text to extract code blocks from." } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The Markdown text to extract code blocks from." } }, required: ["markdown"] },
                     annotations: { title: "Extract Code Blocks", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 },
                 {
@@ -643,7 +550,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Extract all links and images from a Markdown document. Returns a JSON array with link text, URL, " +
                         "line number, and type (inline, reference, image, autolink). " +
                         "Useful for link checking, SEO analysis, or extracting references.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The Markdown text to extract links from." } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The Markdown text to extract links from." } }, required: ["markdown"] },
                     annotations: { title: "Extract Links", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 },
                 {
@@ -652,7 +559,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Generate a Table of Contents from Markdown headings. Returns a Markdown-formatted TOC with " +
                         "indented links to each heading. Handles duplicate heading slugs. " +
                         "The max_depth parameter controls the deepest heading level to include.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The Markdown text to generate a TOC from." }, max_depth: { type: "number", description: "Maximum heading depth (1-6, default: 6)." } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The Markdown text to generate a TOC from." }, max_depth: { type: "integer", minimum: 1, maximum: 6, description: "Maximum heading depth (1-6, default: 6)." } }, required: ["markdown"] },
                     annotations: { title: "Generate Table of Contents", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 },
                 {
@@ -661,7 +568,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Analyze a Markdown document and return comprehensive statistics. Returns JSON with: " +
                         "line/word/character/paragraph/sentence counts, heading/code block/table/link/image/list/blockquote counts, " +
                         "and estimated reading time in minutes.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The Markdown text to analyze." } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The Markdown text to analyze." } }, required: ["markdown"] },
                     annotations: { title: "Analyze Document Statistics", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 },
                 {
@@ -670,432 +577,16 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         "Extract the full structure of a Markdown document. Returns JSON with document statistics, " +
                         "heading outline, code block summary (language, line count, positions), and link summary " +
                         "(totals by type, unique URL count). Provides a bird's-eye view of document architecture.",
-                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", description: "The Markdown text to extract structure from." } }, required: ["markdown"] },
+                    inputSchema: { type: "object" as const, properties: { markdown: { type: "string", minLength: 1, description: "The Markdown text to extract structure from." } }, required: ["markdown"] },
                     annotations: { title: "Extract Document Structure", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
                 },
-                // ── Batch conversion tool ──
-                {
-                    name: "batch_convert",
-                    description:
-                        "Batch convert multiple markdown documents to multiple output formats in a single call. " +
-                        "Supports all conversion formats: txt, csv, json, xml, xlsx, latex, rtf, docx, pdf, html, md, email_html, " +
-                        "slack, discord, jira, confluence, asciidoc, rst, mediawiki, bbcode, textile, orgmode. " +
-                        "Each item in the batch is processed independently — one failure does not stop the rest. " +
-                        "Results include per-item success/error status. " +
-                        "When output_dir is provided, files are saved to disk in subdirectories per input document. " +
-                        "Without output_dir, text format results are returned inline; binary formats return base64.",
-                    inputSchema: {
-                        type: "object" as const,
-                        properties: {
-                            items: {
-                                type: "array",
-                                description: "Array of markdown documents to convert. Each item has 'markdown' (required) and 'title' (optional, used for filename and metadata).",
-                                items: {
-                                    type: "object",
-                                    properties: {
-                                        markdown: { type: "string", description: "The markdown content to convert" },
-                                        title: { type: "string", description: "Document title (used for filename and metadata). Defaults to 'document'" },
-                                    },
-                                    required: ["markdown"],
-                                },
-                            },
-                            formats: {
-                                type: "array",
-                                description: "Array of target format IDs. Valid values: txt, csv, json, xml, xlsx, latex, rtf, docx, pdf, html, md, email_html, slack, discord, jira, confluence, asciidoc, rst, mediawiki, bbcode, textile, orgmode",
-                                items: { type: "string" },
-                            },
-                            output_dir: {
-                                type: "string",
-                                description: "Optional base directory to save converted files. Files saved as: {output_dir}/{title}/{title}.{ext}. If omitted, results are returned inline.",
-                            },
-                        },
-                        required: ["items", "formats"],
-                    },
-                    annotations: {
-                        title: "Batch Convert Markdown",
-                        readOnlyHint: false,
-                        destructiveHint: false,
-                        idempotentHint: true,
-                        openWorldHint: false,
-                    },
-                },
+                batchTool,
             ],
         };
     });
 
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
-        try {
-            const { name, arguments: args } = request.params;
-            const markdown = (args as any).markdown;
-            const outputPath = (args as any).output_path;
-
-            const noMarkdownTools = ['html_to_markdown'];
-            if (!markdown && !noMarkdownTools.includes(name)) throw new Error("Markdown content is required");
-
-            // Guard against oversized inputs to prevent timeouts and memory pressure
-            const maxBytes = config.max_input_bytes;
-            const inputToCheck = markdown ?? (args as any).html ?? '';
-            if (Buffer.byteLength(inputToCheck, 'utf8') > maxBytes) {
-                throw new Error(`Input too large: content exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB limit. Please split the document into smaller sections.`);
-            }
-
-            if (name === "harmonize_markdown") {
-                const file = await unified().use(remarkParse).use(remarkGfm).use(remarkMath).use(remarkStringify, { bullet: '-', fence: '`', fences: true, incrementListMarker: true, listItemIndent: 'one' }).process(markdown);
-                return handleOutput(String(file), outputPath);
-            }
-
-            if (name === "convert_to_txt") return handleOutput(cleanMarkdownText(markdown), outputPath);
-            if (name === "convert_to_rtf") return handleOutput(parseMarkdownToRTF(markdown), outputPath);
-            if (name === "convert_to_latex") return handleOutput(parseMarkdownToLaTeX(markdown), outputPath);
-
-            if (name === "convert_to_docx") {
-                const { elements, footnotes } = parseMarkdownToDocx(markdown);
-                const docOptions: any = {
-                    sections: [{ children: elements }]
-                };
-                if (Object.keys(footnotes).length > 0) {
-                    docOptions.footnotes = footnotes;
-                }
-                const doc = new (await import("docx")).Document(docOptions);
-                const buffer = await Packer.toBuffer(doc);
-                return handleOutput(buffer, outputPath, {
-                    format: 'docx',
-                    description: 'Microsoft Word document generated from Markdown'
-                });
-            }
-
-            if (name === "convert_to_csv") return handleOutput(generateCSV(markdown), outputPath);
-            if (name === "convert_to_json") return handleOutput(generateJSON(markdown, (args as any).title || config.default_title), outputPath);
-            if (name === "convert_to_xml") return handleOutput(generateXML(markdown, (args as any).title || config.default_title), outputPath);
-            if (name === "convert_to_xlsx") return handleOutput(generateXLSXIndex(markdown), outputPath, { format: 'xlsx', description: 'Excel spreadsheet' });
-
-            if (name === "convert_to_html" || name === "convert_to_pdf" || name === "convert_to_image") {
-                const htmlFile = await unified().use(remarkParse).use(remarkGfm).use(remarkRehype).use(rehypeKatex).use(rehypeStringify).process(markdown);
-                const isDark = config.html_theme === 'dark';
-                const themeStyles = isDark
-                    ? 'background: #1a1a2e; color: #e0e0e0;'
-                    : 'background: white; color: black;';
-                const preStyles = isDark
-                    ? 'background: #16213e; color: #e0e0e0;'
-                    : 'background: #f4f4f4;';
-                const thStyles = isDark
-                    ? 'background-color: #0f3460;'
-                    : 'background-color: #f2f2f2;';
-                const borderColor = isDark ? '#334155' : '#ddd';
-                const bqColor = isDark ? '#94a3b8' : '#666';
-                const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous"><style>body { font-family: system-ui; padding: 40px; line-height: 1.6; max-width: 800px; margin: 0 auto; ${themeStyles} } img { max-width: 100%; } pre { ${preStyles} padding: 15px; border-radius: 5px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; margin: 1em 0; } th, td { border: 1px solid ${borderColor}; padding: 8px; text-align: left; } th { ${thStyles} } blockquote { border-left: 4px solid ${borderColor}; margin: 0; padding-left: 1em; color: ${bqColor}; }</style></head><body>${String(htmlFile)}</body></html>`;
-
-                if (name === "convert_to_html") return handleOutput(htmlDoc, outputPath);
-
-                const browser = await getBrowser();
-                try {
-                    const page = await browser.newPage();
-                    await page.setContent(htmlDoc);
-                    let resultBuffer: Buffer;
-
-                    if (name === "convert_to_pdf") {
-                        const m = config.pdf_margin;
-                        resultBuffer = Buffer.from(await page.pdf({ format: config.pdf_page_format as any, margin: { top: m, right: m, bottom: m, left: m } }));
-                        return handleOutput(resultBuffer, outputPath, { format: 'pdf', description: 'PDF document' });
-                    } else {
-                        resultBuffer = Buffer.from(await page.screenshot({ fullPage: true, encoding: 'binary' }));
-                        return handleOutput(resultBuffer, outputPath, { format: 'png', description: 'PNG image' });
-                    }
-                } finally {
-                    await browser.close();
-                }
-            }
-
-            if (name === "convert_to_md") {
-                if (!(args as any).harmonize) return handleOutput(markdown, outputPath);
-                const file = await unified().use(remarkParse).use(remarkGfm).use(remarkMath).use(remarkStringify, { bullet: '-', fence: '`', fences: true, incrementListMarker: true, listItemIndent: 'one' }).process(markdown);
-                return handleOutput(String(file), outputPath);
-            }
-
-            if (name === "generate_html") {
-                const htmlFile = await unified().use(remarkParse).use(remarkGfm).use(remarkRehype).use(rehypeKatex).use(rehypeStringify).process(markdown);
-                const isDark = config.html_theme === 'dark';
-                const docTitle = (args as any).title || config.default_title || 'Document';
-                const htmlDoc = `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${docTitle}</title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous">
-    <style>
-        body { font-family: system-ui, -apple-system, sans-serif; max-width: 800px; margin: 40px auto; padding: 20px; line-height: 1.6; ${isDark ? 'background: #1a1a2e; color: #e0e0e0;' : 'color: #1a1a1a;'} }
-        h1, h2, h3 { ${isDark ? 'color: #f0f0f0;' : 'color: #111;'} margin-top: 2em; }
-        pre { ${isDark ? 'background: #16213e; color: #e0e0e0;' : 'background: #f4f4f4;'} padding: 15px; border-radius: 5px; overflow-x: auto; }
-        code { font-family: monospace; ${isDark ? 'background: #16213e;' : 'background: #eee;'} padding: 2px 4px; border-radius: 3px; }
-        table { border-collapse: collapse; width: 100%; margin: 1em 0; }
-        th, td { border: 1px solid ${isDark ? '#334155' : '#ddd'}; padding: 12px; text-align: left; }
-        th { ${isDark ? 'background: #0f3460;' : 'background: #f8f8f8;'} }
-        blockquote { border-left: 4px solid ${isDark ? '#334155' : '#ddd'}; margin: 0; padding-left: 1em; color: ${isDark ? '#94a3b8' : '#666'}; }
-        img { max-width: 100%; }
-    </style>
-</head>
-<body>${String(htmlFile)}</body>
-</html>`;
-                return { content: [{ type: "text", text: htmlDoc }] };
-            }
-
-            // ── Platform converters ──
-            if (name === "convert_to_slack") return handleOutput(markdownToSlack(markdown), outputPath);
-            if (name === "convert_to_discord") return handleOutput(markdownToDiscord(markdown), outputPath);
-            if (name === "convert_to_jira") return handleOutput(markdownToJira(markdown), outputPath);
-            if (name === "convert_to_confluence") return handleOutput(markdownToConfluence(markdown), outputPath);
-            if (name === "convert_to_asciidoc") return handleOutput(markdownToAsciiDoc(markdown), outputPath);
-            if (name === "convert_to_rst") return handleOutput(markdownToRST(markdown), outputPath);
-            if (name === "convert_to_mediawiki") return handleOutput(markdownToMediaWiki(markdown), outputPath);
-            if (name === "convert_to_bbcode") return handleOutput(markdownToBBCode(markdown), outputPath);
-            if (name === "convert_to_textile") return handleOutput(markdownToTextile(markdown), outputPath);
-            if (name === "convert_to_orgmode") return handleOutput(markdownToOrgMode(markdown), outputPath);
-
-            // ── Email HTML ──
-            if (name === "convert_to_email_html") {
-                const emailHtml = await markdownToEmailHtml(markdown);
-                return handleOutput(emailHtml, outputPath);
-            }
-
-            // ── Import ──
-            if (name === "html_to_markdown") {
-                const html = (args as any).html;
-                if (!html) throw new Error("HTML content is required");
-                return handleOutput(htmlToMarkdown(html), outputPath);
-            }
-
-            // ── Repair / Lint ──
-            if (name === "repair_markdown") return handleOutput(repairMarkdown(markdown), outputPath);
-            if (name === "lint_markdown") return { content: [{ type: "text", text: JSON.stringify(lintMarkdown(markdown), null, 2) }] };
-
-            // ── Analysis ──
-            if (name === "extract_code_blocks") return { content: [{ type: "text", text: JSON.stringify(extractCodeBlocks(markdown), null, 2) }] };
-            if (name === "extract_links") return { content: [{ type: "text", text: JSON.stringify(extractLinks(markdown), null, 2) }] };
-            if (name === "generate_toc") return handleOutput(generateTOC(markdown, (args as any).max_depth || 6), outputPath);
-            if (name === "analyze_document") return { content: [{ type: "text", text: JSON.stringify(analyzeDocument(markdown), null, 2) }] };
-            if (name === "extract_structure") return { content: [{ type: "text", text: JSON.stringify(extractStructure(markdown), null, 2) }] };
-
-            // ── Batch conversion handler ──
-            if (name === "batch_convert") {
-                const items: Array<{ markdown: string; title?: string }> = (args as any).items;
-                const formats: string[] = (args as any).formats;
-                const outputDir: string | undefined = (args as any).output_dir;
-
-                if (!items || !Array.isArray(items) || items.length === 0) {
-                    throw new Error("'items' must be a non-empty array of objects with 'markdown' field");
-                }
-                if (!formats || !Array.isArray(formats) || formats.length === 0) {
-                    throw new Error("'formats' must be a non-empty array of format strings");
-                }
-
-                const results: Array<{
-                    title: string;
-                    format: string;
-                    success: boolean;
-                    file_path?: string;
-                    file_size_bytes?: number;
-                    content?: string;
-                    error?: string;
-                }> = [];
-                let successful = 0;
-                let failed = 0;
-
-                const FORMAT_EXT: Record<string, string> = {
-                    txt: 'txt', csv: 'csv', json: 'json', xml: 'xml', xlsx: 'xlsx',
-                    latex: 'tex', rtf: 'rtf', docx: 'docx', pdf: 'pdf', html: 'html',
-                    md: 'md', email_html: 'html',
-                    slack: 'txt', discord: 'txt', jira: 'txt', confluence: 'txt',
-                    asciidoc: 'adoc', rst: 'rst', mediawiki: 'txt', bbcode: 'txt',
-                    textile: 'txt', orgmode: 'org',
-                };
-
-                // Pre-launch browser if any PDF conversions are needed
-                let browser: any = null;
-                let browserLaunchError: string | null = null;
-                const needsBrowser = formats.includes('pdf');
-                if (needsBrowser) {
-                    try {
-                        browser = await getBrowser();
-                    } catch (err: any) {
-                        // Capture the root cause so per-item PDF failures surface a helpful message
-                        browserLaunchError = err?.message || String(err);
-                    }
-                }
-
-                try {
-                    for (const item of items) {
-                        const md = item.markdown;
-                        const title = item.title || config.default_title || 'document';
-
-                        if (!md) {
-                            for (const fmt of formats) {
-                                results.push({ title, format: fmt, success: false, error: 'Missing markdown content' });
-                                failed++;
-                            }
-                            continue;
-                        }
-
-                        for (const fmt of formats) {
-                            try {
-                                let content: string | Buffer;
-                                let isBinary = false;
-                                const ext = FORMAT_EXT[fmt] || fmt;
-
-                                switch (fmt) {
-                                    case 'txt':
-                                        content = cleanMarkdownText(md);
-                                        break;
-                                    case 'csv':
-                                        content = generateCSV(md);
-                                        break;
-                                    case 'json':
-                                        content = generateJSON(md, title);
-                                        break;
-                                    case 'xml':
-                                        content = generateXML(md, title);
-                                        break;
-                                    case 'latex':
-                                        content = parseMarkdownToLaTeX(md);
-                                        break;
-                                    case 'rtf':
-                                        content = parseMarkdownToRTF(md);
-                                        break;
-                                    case 'html': {
-                                        const htmlFile = await unified().use(remarkParse).use(remarkGfm).use(remarkRehype).use(rehypeKatex).use(rehypeStringify).process(md);
-                                        const isDark = config.html_theme === 'dark';
-                                        const themeStyles = isDark ? 'background: #1a1a2e; color: #e0e0e0;' : 'background: white; color: black;';
-                                        const preStyles = isDark ? 'background: #16213e; color: #e0e0e0;' : 'background: #f4f4f4;';
-                                        const thStyles = isDark ? 'background-color: #0f3460;' : 'background-color: #f2f2f2;';
-                                        const borderColor = isDark ? '#334155' : '#ddd';
-                                        const bqColor = isDark ? '#94a3b8' : '#666';
-                                        content = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous"><style>body { font-family: system-ui; padding: 40px; line-height: 1.6; max-width: 800px; margin: 0 auto; ${themeStyles} } img { max-width: 100%; } pre { ${preStyles} padding: 15px; border-radius: 5px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; margin: 1em 0; } th, td { border: 1px solid ${borderColor}; padding: 8px; text-align: left; } th { ${thStyles} } blockquote { border-left: 4px solid ${borderColor}; margin: 0; padding-left: 1em; color: ${bqColor}; }</style></head><body>${String(htmlFile)}</body></html>`;
-                                        break;
-                                    }
-                                    case 'md': {
-                                        content = md;
-                                        break;
-                                    }
-                                    case 'email_html': {
-                                        content = await markdownToEmailHtml(md);
-                                        break;
-                                    }
-                                    case 'docx': {
-                                        const { elements, footnotes } = parseMarkdownToDocx(md);
-                                        const docOptions: any = { sections: [{ children: elements }] };
-                                        if (Object.keys(footnotes).length > 0) {
-                                            docOptions.footnotes = footnotes;
-                                        }
-                                        const doc = new (await import("docx")).Document(docOptions);
-                                        content = await Packer.toBuffer(doc);
-                                        isBinary = true;
-                                        break;
-                                    }
-                                    case 'xlsx': {
-                                        content = generateXLSXIndex(md);
-                                        isBinary = true;
-                                        break;
-                                    }
-                                    case 'pdf': {
-                                        if (!browser) {
-                                            throw new Error(
-                                                browserLaunchError
-                                                    ? `Browser launch failed — cannot generate PDF. Cause: ${browserLaunchError}`
-                                                    : 'Browser launch failed — cannot generate PDF. Ensure Chrome/Chromium is available.'
-                                            );
-                                        }
-                                        const htmlFile = await unified().use(remarkParse).use(remarkGfm).use(remarkRehype).use(rehypeKatex).use(rehypeStringify).process(md);
-                                        const isDark = config.html_theme === 'dark';
-                                        const themeStyles = isDark ? 'background: #1a1a2e; color: #e0e0e0;' : 'background: white; color: black;';
-                                        const preStyles = isDark ? 'background: #16213e; color: #e0e0e0;' : 'background: #f4f4f4;';
-                                        const thStyles = isDark ? 'background-color: #0f3460;' : 'background-color: #f2f2f2;';
-                                        const borderColor = isDark ? '#334155' : '#ddd';
-                                        const bqColor = isDark ? '#94a3b8' : '#666';
-                                        const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" integrity="sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV" crossorigin="anonymous"><style>body { font-family: system-ui; padding: 40px; line-height: 1.6; max-width: 800px; margin: 0 auto; ${themeStyles} } img { max-width: 100%; } pre { ${preStyles} padding: 15px; border-radius: 5px; overflow-x: auto; } table { border-collapse: collapse; width: 100%; margin: 1em 0; } th, td { border: 1px solid ${borderColor}; padding: 8px; text-align: left; } th { ${thStyles} } blockquote { border-left: 4px solid ${borderColor}; margin: 0; padding-left: 1em; color: ${bqColor}; }</style></head><body>${String(htmlFile)}</body></html>`;
-                                        const page = await browser.newPage();
-                                        try {
-                                            await page.setContent(htmlDoc);
-                                            const m = config.pdf_margin;
-                                            content = Buffer.from(await page.pdf({ format: config.pdf_page_format as any, margin: { top: m, right: m, bottom: m, left: m } }));
-                                            isBinary = true;
-                                        } finally {
-                                            await page.close();
-                                        }
-                                        break;
-                                    }
-                                    // Platform converters
-                                    case 'slack': content = markdownToSlack(md); break;
-                                    case 'discord': content = markdownToDiscord(md); break;
-                                    case 'jira': content = markdownToJira(md); break;
-                                    case 'confluence': content = markdownToConfluence(md); break;
-                                    case 'asciidoc': content = markdownToAsciiDoc(md); break;
-                                    case 'rst': content = markdownToRST(md); break;
-                                    case 'mediawiki': content = markdownToMediaWiki(md); break;
-                                    case 'bbcode': content = markdownToBBCode(md); break;
-                                    case 'textile': content = markdownToTextile(md); break;
-                                    case 'orgmode': content = markdownToOrgMode(md); break;
-                                    default:
-                                        throw new Error(`Unsupported format: ${fmt}`);
-                                }
-
-                                // Handle output
-                                if (outputDir) {
-                                    const dirPath = path.join(outputDir, title);
-                                    const filePath = path.join(dirPath, `${title}.${ext}`);
-                                    await fs.mkdir(dirPath, { recursive: true });
-                                    await fs.writeFile(filePath, content);
-                                    const stats = await fs.stat(filePath);
-                                    results.push({
-                                        title, format: fmt, success: true,
-                                        file_path: filePath, file_size_bytes: stats.size,
-                                    });
-                                } else if (isBinary) {
-                                    const buf = Buffer.isBuffer(content) ? content : Buffer.from(content);
-                                    results.push({
-                                        title, format: fmt, success: true,
-                                        file_size_bytes: buf.length,
-                                        content: buf.toString('base64').substring(0, 1000) + (buf.toString('base64').length > 1000 ? '...' : ''),
-                                    });
-                                } else {
-                                    results.push({
-                                        title, format: fmt, success: true,
-                                        content: content as string,
-                                    });
-                                }
-                                successful++;
-                            } catch (convErr: any) {
-                                results.push({ title, format: fmt, success: false, error: convErr.message });
-                                failed++;
-                            }
-                        }
-                    }
-                } finally {
-                    if (browser) {
-                        await browser.close();
-                    }
-                }
-
-                const summary = {
-                    total_conversions: successful + failed,
-                    successful,
-                    failed,
-                    items_processed: items.length,
-                    formats_requested: formats.length,
-                };
-
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({ summary, results }, null, 2),
-                    }],
-                };
-            }
-
-            throw new Error(`Unknown tool: ${name}`);
-        } catch (error: any) {
-            return { content: [{ type: "text", text: `Error: ${error.message}` }], isError: true };
-        }
-    });
+    server.setRequestHandler(CallToolRequestSchema, ({ params }) =>
+        callTool(params.name, params.arguments, { ...config, getBrowser }));
 
     // ── Prompts ──────────────────────────────────────────────────────
     server.setRequestHandler(ListPromptsRequestSchema, async () => {
@@ -1179,7 +670,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
         const { name, arguments: args } = request.params;
 
         if (name === "convert-document") {
-            const format = args?.format || "pdf";
+            const format = (args?.format || "pdf").toLowerCase();
             const markdown = args?.markdown || "";
             return {
                 description: `Convert Markdown to ${format.toUpperCase()}`,
@@ -1188,7 +679,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                         role: "user" as const,
                         content: {
                             type: "text" as const,
-                            text: `Please convert the following Markdown document to ${format.toUpperCase()} format using the convert_to_${format} tool.\n\n${markdown}`,
+                            text: `Please convert the following Markdown document to ${format.toUpperCase()} format using the convert_to_${format === "png" ? "image" : format} tool.\n\n${markdown}`,
                         },
                     },
                 ],
@@ -1318,6 +809,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                                 ],
                                 total: 23,
                                 special_tools: [
+                                    { name: batchTool.name, description: batchTool.description },
                                     { name: "harmonize_markdown", description: "Normalize Markdown formatting without changing content" },
                                     { name: "generate_html", description: "Generate HTML string without file I/O (read-only)" },
                                 ],
@@ -1364,7 +856,7 @@ function setupServerHandlers(server: Server, config: ServerConfig) {
                             "",
                             "For data extraction:",
                             "  - CSV  — Lightweight tabular data from Markdown tables",
-                            "  - XLSX — Full Excel workbook with formatted tables",
+                            "  - XLSX — Excel workbook with tables and surrounding text",
                             "  - JSON — Machine-readable structured representation",
                             "  - XML  — XML-based data interchange",
                             "",
@@ -1443,7 +935,7 @@ async function getOrCreateInstance(sessionId: string, config?: ServerConfig): Pr
     const server = new Server(
         {
             name: "markdown-formatter-mcp",
-            version: "2.1.0",
+            version: pkg.version,
         },
         {
             capabilities: {
@@ -1479,12 +971,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const serverCard = {
             name: "markdown-formatter-mcp",
             displayName: "AI Answer Copier — Markdown Formatter",
-            description: "MCP Server with 33 tools: convert Markdown to 23 formats (PDF, DOCX, HTML, Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode, Email HTML, and more), plus document analysis, repair/lint, and HTML import. Built for educators, developers, and AI workflows.",
+            description: "MCP Server with 34 tools including batch conversion: convert Markdown to 23 formats (PDF, DOCX, HTML, Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode, Email HTML, and more), plus document analysis, repair/lint, and HTML import. Built for educators, developers, and AI workflows.",
             homepage: "https://ai-answer-copier.vercel.app",
-            repository: "https://github.com/XJTLUmedia/AI_answer_copier",
+            repository: "https://github.com/XJTLUmedia/MCP_Markdown_Formatter",
             icons: {
-                light: "https://raw.githubusercontent.com/XJTLUmedia/AI_answer_copier/main/mcp-server/icon.svg",
-                dark: "https://raw.githubusercontent.com/XJTLUmedia/AI_answer_copier/main/mcp-server/icon.svg",
+                light: "https://raw.githubusercontent.com/XJTLUmedia/MCP_Markdown_Formatter/main/mcp-server/icon.svg",
+                dark: "https://raw.githubusercontent.com/XJTLUmedia/MCP_Markdown_Formatter/main/mcp-server/icon.svg",
             },
             mcpV1: {
                 capabilities: { tools: true, prompts: true, resources: true },
@@ -1502,7 +994,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     { name: "convert_to_xlsx", description: "Convert Markdown tables to Excel XLSX spreadsheet" },
                     { name: "convert_to_html", description: "Convert Markdown to complete, styled HTML document" },
                     { name: "convert_to_md", description: "Export Markdown content, optionally harmonized" },
-                    { name: "generate_html", description: "Generate self-contained HTML document (read-only, no file I/O)" },
+                    { name: "generate_html", description: "Generate styled HTML document (read-only, no file I/O)" },
                     { name: "convert_to_email_html", description: "Convert Markdown to email-optimized HTML with inlined styles" },
                     { name: "convert_to_slack", description: "Convert Markdown to Slack mrkdwn format" },
                     { name: "convert_to_discord", description: "Convert Markdown to Discord-compatible formatting" },
@@ -1522,6 +1014,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
                     { name: "generate_toc", description: "Generate Table of Contents from Markdown headings" },
                     { name: "analyze_document", description: "Comprehensive document statistics (words, lines, reading time)" },
                     { name: "extract_structure", description: "Full document structure overview (stats, outline, summaries)" },
+                    { name: batchTool.name, description: batchTool.description },
                 ],
                 prompts: [
                     { name: "convert-document", description: "Convert a Markdown document to a specified output format" },
@@ -1545,12 +1038,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     res.setHeader('mcp-session-id', sessionId);
 
     // Read session configuration from query params (forwarded by Smithery Gateway)
+    const maxBytes = Number(req.query.max_input_bytes);
     const sessionConfig: ServerConfig = {
         pdf_page_format: (req.query.pdf_page_format as string) || 'A4',
         pdf_margin: (req.query.pdf_margin as string) || '20mm',
         html_theme: (req.query.html_theme as string) || 'light',
-        default_title: (req.query.default_title as string) || 'document',
-        max_input_bytes: Number(req.query.max_input_bytes) || 10 * 1024 * 1024,
+        default_title: typeof req.query.default_title === 'string' && req.query.default_title || 'document',
+        max_input_bytes: Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : getDefaultConfig().max_input_bytes,
     };
 
     // Evict stale sessions on every request (cheap O(n) scan, n stays small in practice)
@@ -1627,7 +1121,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             console.log(`[MCP] Cold Start/Instance Migration detected for session ${sessionId}. Forcing initialization.`);
             // Access internal SDK property to bypass the initialize handshake requirement
             // in stateless serverless environments. Guarded to survive future SDK changes.
-            const srv = instance.server as any;
+            const srv = instance.server as unknown as { _initialized?: boolean };
             if (typeof srv._initialized !== 'undefined') {
                 srv._initialized = true;
             }
@@ -1636,7 +1130,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             // transport._initialized and transport.sessionId — without these,
             // all non-initialize requests (resources/list, prompts/list, etc.)
             // return 400 "Server not initialized" or 400 "Mcp-Session-Id required".
-            const trn = instance.transport as any;
+            const trn = instance.transport as unknown as { _initialized?: boolean; sessionIdGenerator?: unknown; sessionId?: string };
             if (typeof trn._initialized !== 'undefined') {
                 trn._initialized = true;
             }
@@ -1727,12 +1221,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             res.send(text);
         }
         res.end();
-    } catch (error: any) {
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         console.error("[MCP] Execution error:", error);
         if (!res.headersSent) {
-            res.status(500).json({ error: error.message });
+            res.status(500).json({ error: message });
         } else {
-            res.write(`data: ${JSON.stringify({ error: error.message })}\n\n`);
+            res.write(`data: ${JSON.stringify({ error: message })}\n\n`);
             res.end();
         }
     }

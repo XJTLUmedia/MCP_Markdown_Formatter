@@ -40,7 +40,7 @@ export interface TocEntry {
 // ── Code Block Extraction ────────────────────────────────────────────
 export function extractCodeBlocks(md: string): CodeBlock[] {
     const blocks: CodeBlock[] = [];
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     let inBlock = false;
     let currentLang = '';
     let currentCode: string[] = [];
@@ -86,7 +86,7 @@ export function extractCodeBlocks(md: string): CodeBlock[] {
 // ── Link Extraction ──────────────────────────────────────────────────
 export function extractLinks(md: string): LinkInfo[] {
     const links: LinkInfo[] = [];
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     let inCodeBlock = false;
 
     for (let i = 0; i < lines.length; i++) {
@@ -142,7 +142,7 @@ export function generateTOC(md: string, maxDepth: number = 6): string {
 
 export function extractTocEntries(md: string, maxDepth: number = 6): TocEntry[] {
     const entries: TocEntry[] = [];
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     let inCodeBlock = false;
     const slugCounts = new Map<string, number>();
 
@@ -188,12 +188,12 @@ export function extractTocEntries(md: string, maxDepth: number = 6): TocEntry[] 
 
 // ── Document Statistics ──────────────────────────────────────────────
 export function analyzeDocument(md: string): DocStats {
-    const lines = md.split('\n');
+    const lines = md.split(/\r\n?|\n/);
     const plainText = md
         .replace(/```[\s\S]*?```/g, '')
         .replace(/`[^`]+`/g, '')
-        .replace(/<[^>]+>/g, '')
-        .replace(/[#*_~`>\[\]|()!]/g, ' ');
+        .replace(/<\/?[a-z][\w-]*(?:[ \t][^<>\r\n]*)?\/?>/gi, '')
+        .replace(/[#*_~`>[\]|()!]/g, ' ');
 
     const words = plainText.split(/\s+/).filter(w => w.length > 0).length;
     const sentences = plainText.split(/[.!?]+\s/).filter(s => s.trim().length > 0).length;

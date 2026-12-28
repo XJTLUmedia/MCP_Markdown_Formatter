@@ -1,7 +1,7 @@
+import { escapeText } from 'entities';
 import { saveAs } from 'file-saver';
 import * as XLSX from 'xlsx';
-import { toPng } from 'html-to-image';
-import { jsPDF } from 'jspdf';
+import { captureDocument, capturePdf } from './capture';
 import {
     Document,
     Packer,
@@ -57,7 +57,7 @@ export function exportAsHtml(htmlContent: string, filename: string = 'document')
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${filename}</title>
+    <title>${escapeText(filename)}</title>
     <style>
         body { font-family: system-ui, -apple-system, sans-serif; max-width: 800px; margin: 40px auto; padding: 20px; line-height: 1.6; color: #1a1a1a; }
         h1, h2, h3 { color: #111; margin-top: 2em; }
@@ -130,14 +130,7 @@ export function exportAsXML(content: string, filename: string = 'document'): voi
  * Export as RTF (.rtf) with robust structure and formatting
  */
 export function exportAsRTF(content: string, filename: string = 'document'): void {
-    const rtfHeader = "{\\rtf1\\ansi\\ansicpg1252\\deff0\\nouicompat\n" +
-        "{\\fonttbl{\\f0\\fnil\\fcharset0 Calibri;}{\\f1\\fnil\\fcharset0 Consolas;}{\\f2\\fnil\\fcharset0 Cambria Math;}}\n" +
-        "{\\colortbl ;\\red0\\green0\\blue0;\\red102\\green102\\blue102;\\red240\\green240\\blue240;\\red79\\green70\\blue229;\\red229\\green231\\blue235;\\red204\\green204\\blue204;}\n" +
-        "\\viewkind4\\uc1\\f0\\fs24 ";
-
-    const rtfContent = parseMarkdownToRTF(content);
-    const finalRtf = rtfHeader + rtfContent + "}";
-
+    const finalRtf = parseMarkdownToRTF(content);
     const blob = new Blob([finalRtf], { type: 'application/rtf' });
     saveAs(blob, filename.endsWith('.rtf') ? filename : `${filename}.rtf`);
 }
@@ -177,15 +170,7 @@ export async function exportAsImage(elementId: string, filename: string = 'previ
     document.body.prepend(sandbox);
 
     try {
-        // Essential delay for layout calculation
-        await new Promise(resolve => setTimeout(resolve, 800));
-
-        const dataUrl = await toPng(sandbox, {
-            backgroundColor: '#ffffff',
-            quality: 1,
-            pixelRatio: 2,
-            cacheBust: true
-        });
+        const dataUrl = await captureDocument(sandbox);
         saveAs(dataUrl, `${filename}.png`);
     } catch (err) {
         console.error('Image Export Failure:', err);
@@ -200,14 +185,12 @@ export async function exportAsImage(elementId: string, filename: string = 'previ
  */
 export async function exportAsWord(markdownContent: string, filename: string = 'document'): Promise<void> {
     const { elements, footnotes } = parseMarkdownToDocx(markdownContent);
-    const docOptions: any = {
+    const docOptions: ConstructorParameters<typeof Document>[0] = {
+        footnotes,
         styles: { paragraphStyles: [{ id: 'Normal', name: 'Normal', run: { font: 'Calibri', size: 24 }, paragraph: { spacing: { line: 276 } } }] },
         numbering: { config: [{ reference: 'default-numbering', levels: [{ level: 0, format: 'decimal', text: '%1.', alignment: AlignmentType.START, style: { paragraph: { indent: { left: 720, hanging: 360 } } } }] }] },
         sections: [{ properties: { page: { margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 } } }, children: elements }]
     };
-    if (Object.keys(footnotes).length > 0) {
-        docOptions.footnotes = footnotes;
-    }
     const doc = new Document(docOptions);
     const blob = await Packer.toBlob(doc);
     saveAs(blob, filename.endsWith('.docx') ? filename : `${filename}.docx`);
@@ -228,48 +211,7 @@ export async function exportAsPdf(_htmlContent: string, filename: string = 'docu
     document.body.prepend(sandbox);
 
     try {
-        // Essential stabilization delay
-        await new Promise(resolve => setTimeout(resolve, 1000));
-
-        // Phase 3: High-Res Capture
-        const dataUrl = await toPng(sandbox, {
-            backgroundColor: '#ffffff',
-            quality: 1,
-            pixelRatio: 2,
-            cacheBust: true
-        });
-
-        // Phase 4: Construct PDF with Multi-Page Support
-        const pdf = new jsPDF({
-            orientation: 'portrait',
-            unit: 'mm',
-            format: 'a4'
-        });
-
-        const imgProps = pdf.getImageProperties(dataUrl);
-        const pageWidth = pdf.internal.pageSize.getWidth();
-        const pageHeight = pdf.internal.pageSize.getHeight();
-
-        const imgWidth = pageWidth;
-        const imgHeight = (imgProps.height * imgWidth) / imgProps.width;
-
-        let heightLeft = imgHeight;
-        let position = 0;
-        let p = 0;
-
-        // Page 1
-        pdf.addImage(dataUrl, 'PNG', 0, position, imgWidth, imgHeight);
-        heightLeft -= pageHeight;
-
-        // Consecutive Pages Waterfall
-        while (heightLeft > 0) {
-            p++;
-            position = -(pageHeight * p);
-            pdf.addPage();
-            pdf.addImage(dataUrl, 'PNG', 0, position, imgWidth, imgHeight);
-            heightLeft -= pageHeight;
-        }
-
+        const pdf = await capturePdf(sandbox);
         pdf.save(`${filename}.pdf`);
 
     } catch (err) {

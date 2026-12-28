@@ -24,7 +24,7 @@
     "default_title": {
       "type": "string",
       "title": "Default Document Title",
-      "description": "Fallback document title when none is provided. Used in PDF metadata, HTML title, XML root.",
+      "description": "Fallback document title when none is provided. Used in PDF metadata, HTML title, XML title and batch filenames.",
       "default": "document"
     },
     "code_style": {
@@ -37,8 +37,8 @@
     "max_input_bytes": {
       "type": "number",
       "title": "Max Input Size (bytes)",
-      "description": "Max input size in bytes. Documents exceeding this are rejected. Default: 1 GB (1073741824).",
-      "default": 1073741824
+      "description": "Maximum UTF-8 bytes per document, including each batch item. Defaults to 10 MiB (10485760 bytes).",
+      "default": 10485760
     }
   },
   "required": []

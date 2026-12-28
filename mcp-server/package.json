@@ -1,6 +1,6 @@
 {
     "name": "@xjtlumedia/markdown-mcp-server",
-    "version": "2.3.1",
+    "version": "2.3.2",
     "description": "AI Answer Copier — MCP Server with 34 tools: batch convert, PDF, DOCX, HTML, Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode, Email HTML, CSV, JSON, XML, XLSX, LaTeX, RTF, and more. Plus document analysis, repair/lint, and HTML import.",
     "mcpName": "io.github.XJTLUmedia/markdown-formatter",
     "type": "module",
@@ -11,7 +11,8 @@
     "homepage": "https://ai-answer-copier.vercel.app",
     "repository": {
         "type": "git",
-        "url": "https://github.com/XJTLUmedia/AI_answer_copier.git"
+        "url": "https://github.com/XJTLUmedia/MCP_Markdown_Formatter.git",
+        "directory": "mcp-server"
     },
     "keywords": [
         "mcp",
@@ -64,6 +65,8 @@
     "dependencies": {
         "@modelcontextprotocol/sdk": "^1.25.3",
         "docx": "^9.5.1",
+        "entities": "^6.0.1",
+        "mdast-util-to-string": "^4.0.0",
         "puppeteer-core": "^23.11.1",
         "rehype-katex": "^7.0.0",
         "rehype-parse": "^9.0.0",
@@ -73,9 +76,10 @@
         "remark-parse": "^11.0.0",
         "remark-rehype": "^11.1.0",
         "remark-stringify": "^11.0.0",
+        "sanitize-filename": "^1.6.5",
         "unified": "^11.0.5",
         "xlsx": "^0.18.5",
-        "zod": "^3.23.8"
+        "zod": "^3.25.76"
     },
     "devDependencies": {
         "@types/node": "^20.11.0",
