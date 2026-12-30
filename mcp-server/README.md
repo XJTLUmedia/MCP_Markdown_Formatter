@@ -81,14 +81,24 @@ You asked an AI to generate 20 exam questions. It delivered — beautifully. But
 
 `batch_convert` requires non-empty `items` and `formats` arrays. Each item supplies its own `markdown` string and optional `title`. The default input limit is 10 MiB per document. The response includes a summary and a result for each document and format, so a failed conversion leaves other results available.
 
-With `output_dir`, each document gets a new directory on the server. Filenames use sanitized titles and distinct extensions for formats that share a file type. Numeric suffixes prevent collisions. Without `output_dir`, text is returned inline and DOCX, XLSX and PDF are returned as complete base64 strings. For large conversions, use local stdio with `output_dir` to keep responses small.
+With local stdio and `output_dir`, each document gets a new directory under the export root. Filenames use sanitized titles and distinct extensions for formats that share a file type. Numeric suffixes prevent collisions. Without `output_dir`, text is returned inline and DOCX, XLSX and PDF are returned as complete base64 strings. For large conversions, use local stdio with `output_dir` to keep responses small.
 
-The email format ID is `email_html`. The alias `email` is also accepted. For single-document conversions, use `markdown` and an optional `output_path`. The `html_to_markdown` tool accepts `html`.
+The email format ID is `email_html`. The alias `email` is also accepted. For single-document conversions, use `markdown` and, on local stdio, an optional `output_path`. The `html_to_markdown` tool accepts `html`.
 
 
 ---
 
 ## Quick Start
+
+### File output and migration
+
+**HTTP returns results inline.** Omit `output_path` and `output_dir`. Both are rejected over HTTP. Single binary conversions return a preview and file size. Use `batch_convert` for complete DOCX, XLSX or PDF files as base64, or local stdio to save a full PNG.
+
+**Local stdio requires Node.js 22 or newer.** The first file export creates a private `Markdown-Exports` folder in your home directory. To use another location, set the server process's `MCP_OUTPUT_ROOT` environment variable to an existing, dedicated directory using an absolute path. Keep this directory private and separate from applications, configuration and web content. Only give trusted processes access to modify it. Restart the server after changing the setting.
+
+- Replace absolute destinations with paths relative to the export folder. Parent traversal, hidden names and symlinks are rejected. Missing subdirectories are created automatically.
+- For `output_path`, choose a new filename with the matching extension, including `.org` for Org Mode, `.tex` for LaTeX and `.txt` for text-based chat formats. Existing files are never overwritten.
+- For `output_dir`, use a relative subdirectory or `.` for the export folder itself. Each document gets its own directory. The response includes the absolute paths of saved files.
 
 ### Install via npx (Recommended)
 
@@ -183,7 +193,7 @@ npx @modelcontextprotocol/inspector https://ai-answer-copier.vercel.app/api/mcp
 
 Once connected, just talk to your AI naturally:
 
-> **"Batch-convert 5 markdown documents into DOCX, PDF, and HTML simultaneously and save them to my Downloads folder."**
+> **"Batch-convert 5 markdown documents into DOCX, PDF, and HTML simultaneously and save them to my local export folder."**
 
 The AI will use `batch_convert` with all five documents and three format IDs.
 
@@ -191,9 +201,9 @@ The AI will use `batch_convert` with all five documents and three format IDs.
 
 The AI will use `convert_to_csv` automatically.
 
-> **"Convert this markdown into a Word document and save it to my Desktop."**
+> **"Convert this markdown into a Word document and save it to my local export folder."**
 
-The AI calls `convert_to_docx` with `output_path: "C:/Users/you/Desktop/questions.docx"`.
+The AI calls `convert_to_docx` with `output_path: "questions.docx"`.
 
 > **"Take these lecture notes and produce a print-ready PDF."**
 
@@ -353,7 +363,7 @@ Try the web interface (no install needed):
 | Excel Export | `xlsx` |
 | PDF/PNG Export | `puppeteer` |
 | Schema Validation | `zod` |
-| Runtime | Node.js (ESM) |
+| Runtime | Node.js 22+ (local stdio, ESM) |
 
 ---
 

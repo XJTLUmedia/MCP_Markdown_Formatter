@@ -11,6 +11,7 @@ import {
     ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { batchTool } from './batch-convert.js';
+import { localOutput } from './local-output.js';
 import { callTool } from './tool-handler.js';
 import { createRequire } from 'node:module';
 import puppeteer from 'puppeteer-core';
@@ -86,17 +87,18 @@ const server = new Server(
 
 // --- Shared parameter description constants ---
 const PARAM_MARKDOWN = "The raw Markdown source text to convert. Supports GitHub-Flavored Markdown (tables, task lists, strikethrough) and KaTeX math expressions. Pass the full document content as a string, not a file path.";
-const PARAM_OUTPUT_PATH_TEXT = "Optional. Absolute or relative file path (e.g. './output.txt') where the result will be saved. Parent directories are created automatically. If omitted, the converted text content is returned directly in the response as a string. If provided, the file is written to disk and a JSON summary with { success, file_path, file_size_bytes, format } is returned instead.";
+const OUTPUT_RULES = "Optional relative path under the local export root (default ~/Markdown-Exports). Use a new filename with the format's extension. No absolute paths, hidden names, parent traversal or symlinks. Parent directories are created automatically.";
+const PARAM_OUTPUT_PATH_TEXT = OUTPUT_RULES + " Omit to return the converted text inline.";
 const PARAM_OUTPUT_PATH_BINARY = (fmt: string) =>
-    `Optional. Absolute or relative file path (e.g. './output.${fmt}') where the binary file will be saved. Parent directories are created automatically. If provided, the file is written to disk and a JSON summary with { success, file_path, file_size_bytes, format } is returned. If omitted, a JSON object with { format, file_size_bytes, hint, base64_preview } is returned — the hint will instruct you to call the tool again with output_path to save the file. Binary formats (${fmt.toUpperCase()}) should almost always specify output_path.`;
+    OUTPUT_RULES + ` Use a .${fmt} filename. Omit to return a preview and file size.`;
 const PARAM_TITLE = "Optional document title for metadata. Defaults to 'document' unless configured otherwise.";
 
 // Text-output tool annotations: no file write when output_path is omitted → read-only; with output_path → side effect
 const TEXT_TOOL_ANNOTATIONS = {
     title: undefined as string | undefined,
     readOnlyHint: false,      // can write files when output_path is provided
-    destructiveHint: true,     // overwrites files at output_path without warning
-    idempotentHint: true,      // same input always produces the same output
+    destructiveHint: false,
+    idempotentHint: false,
     openWorldHint: false,      // does not interact with external services
 };
 
@@ -104,8 +106,8 @@ const TEXT_TOOL_ANNOTATIONS = {
 const BROWSER_TOOL_ANNOTATIONS = {
     title: undefined as string | undefined,
     readOnlyHint: false,
-    destructiveHint: true,
-    idempotentHint: true,
+    destructiveHint: false,
+    idempotentHint: false,
     openWorldHint: true,       // Rendered documents may load external images or fonts
 };
 
@@ -118,7 +120,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Standardize and normalize Markdown syntax without changing the document's meaning. " +
                     "Re-formats headers (ATX-style), normalizes list markers to '-', enforces fenced code blocks with backticks, " +
                     "and applies consistent indentation. " +
-                    "Side effects: when output_path is provided, writes the harmonized Markdown to disk (creates parent directories as needed, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the harmonized Markdown to disk (creates parent directories as needed, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the harmonized text as a string with no file I/O. " +
                     "Returns: harmonized Markdown string (if no output_path), or JSON with { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this tool when you need to clean up inconsistent Markdown formatting before further processing. " +
@@ -139,7 +141,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 description:
                     "Convert Markdown to plain text by stripping all formatting — removes headers, bold/italic markers, links, images, code fences, and HTML tags. " +
                     "The result is a human-readable plain-text string with no markup. This is a destructive conversion: formatting information is permanently lost. " +
-                    "Side effects: when output_path is provided, writes the plain text to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the plain text to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the plain text string directly. " +
                     "Returns: plain text string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this instead of convert_to_md when you need formatting-free content (e.g. for indexing, search, or clipboard). " +
@@ -159,7 +161,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 description:
                     "Convert Markdown to Rich Text Format (RTF). Produces an RTF document string preserving basic formatting: " +
                     "bold, italic, headers (as styled paragraphs), lists, and code blocks. " +
-                    "Side effects: when output_path is provided, writes the RTF file to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the RTF file to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the raw RTF markup as a string. " +
                     "Returns: RTF markup string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this when the target application requires RTF (e.g. legacy word processors, email clients). " +
@@ -180,7 +182,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Convert Markdown to LaTeX source code. Produces a LaTeX document fragment with \\section, \\textbf, \\textit, " +
                     "\\begin{itemize}/\\begin{enumerate} list environments, verbatim code blocks, and table environments. " +
                     "KaTeX math expressions in the Markdown are passed through as native LaTeX math. " +
-                    "Side effects: when output_path is provided, writes the .tex file to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the .tex file to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the LaTeX source as a string. " +
                     "Returns: LaTeX source string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this when you need to embed content in a LaTeX workflow or compile to PDF via pdflatex/xelatex externally. " +
@@ -201,7 +203,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Convert Markdown to a Microsoft Word DOCX file. Produces a binary .docx document with styled headings, " +
                     "bold/italic text, numbered and bulleted lists, and code formatting. " +
                     "This is a binary format — output_path should almost always be provided. " +
-                    "Side effects: when output_path is provided, writes the DOCX binary to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the DOCX binary to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns a JSON object with { format: 'docx', file_size_bytes, hint, base64_preview } — " +
                     "the hint will tell you to re-call with output_path to save the file. " +
                     "Returns: JSON write-confirmation (if output_path set), or JSON binary-guidance object (if omitted). " +
@@ -226,7 +228,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "This is a binary format — output_path should almost always be provided. " +
                     "Side effects: launches a transient headless browser process for rendering (no network requests are made for the conversion itself, " +
                     "though the HTML references a CDN KaTeX stylesheet which may be fetched). " +
-                    "When output_path is provided, writes the PDF to disk (creates parent directories, overwrites existing files). " +
+                    "When output_path is provided, writes the PDF to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns JSON { format: 'pdf', file_size_bytes, hint, base64_preview }. " +
                     "Returns: JSON write-confirmation (if output_path set), or JSON binary-guidance object (if omitted). " +
                     "Use this for high-fidelity, print-ready document output. " +
@@ -249,7 +251,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "set PUPPETEER_EXECUTABLE_PATH env var to override auto-detection. " +
                     "This is a binary format — output_path should almost always be provided. " +
                     "Side effects: launches a transient headless browser process (no persistent state; may fetch KaTeX CDN stylesheet). " +
-                    "When output_path is provided, writes the PNG to disk (creates parent directories, overwrites existing files). " +
+                    "When output_path is provided, writes the PNG to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns JSON { format: 'png', file_size_bytes, hint, base64_preview }. " +
                     "Returns: JSON write-confirmation (if output_path set), or JSON binary-guidance object (if omitted). " +
                     "Use this when you need a visual snapshot of the rendered Markdown (e.g. for embedding in chat, previews, social cards). " +
@@ -270,7 +272,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Extract tables from Markdown and convert them to CSV format. Parses GFM pipe-tables from the input and outputs " +
                     "comma-separated values. If the Markdown contains multiple tables, they are concatenated with a blank line separator. " +
                     "Non-table content is ignored. If the Markdown contains no tables, returns an empty string. " +
-                    "Side effects: when output_path is provided, writes the CSV to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the CSV to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the CSV text directly as a string. " +
                     "Returns: CSV text string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this for lightweight tabular export or when downstream tools expect CSV. " +
@@ -291,7 +293,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Convert Markdown to JSON with title, export_timestamp, plain text content, " +
                     "and structured_content, an array of text blocks split on blank lines. " +
                     "Useful for programmatic analysis or feeding structured content into other systems. " +
-                    "Side effects: when output_path is provided, writes the JSON to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the JSON to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the JSON string directly. " +
                     "Returns: JSON string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this when you need a machine-readable text representation of the Markdown content. " +
@@ -313,7 +315,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Convert Markdown to XML with a <document> root, <title>, plain text <content>, " +
                     "and an export timestamp in <metadata>. " +
                     "Produces well-formed XML with an <?xml?> declaration. " +
-                    "Side effects: when output_path is provided, writes the XML to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the XML to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the XML string directly. " +
                     "Returns: XML string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this for XML-based data interchange or when downstream systems require XML input. " +
@@ -336,7 +338,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "and creates one Document sheet containing table rows and surrounding text. " +
                     "Non-table blocks appear in the first column. " +
                     "This is a binary format — output_path should almost always be provided. " +
-                    "Side effects: when output_path is provided, writes the XLSX binary to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the XLSX binary to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns JSON { format: 'xlsx', file_size_bytes, hint, base64_preview }. " +
                     "Returns: JSON write-confirmation (if output_path set), or JSON binary-guidance object (if omitted). " +
                     "Use this when you need an editable Excel workbook. " +
@@ -357,7 +359,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Convert Markdown to a complete, styled HTML document. Renders GFM (tables, task lists, strikethrough) and " +
                     "KaTeX math into semantic HTML with an embedded stylesheet for clean presentation. " +
                     "The output is a full <!DOCTYPE html> document with <head> (charset, KaTeX CSS CDN link, inline styles) and <body>. " +
-                    "Side effects: when output_path is provided, writes the HTML file to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the HTML file to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the full HTML string directly. " +
                     "Returns: HTML document string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this when you need a file saved to disk or when you need the full document. " +
@@ -379,7 +381,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                     "Export Markdown content, optionally harmonizing its formatting first. When harmonize=false (default), " +
                     "returns the input Markdown unchanged. When harmonize=true, applies the same normalization as harmonize_markdown " +
                     "(ATX-style headers, '-' list markers, fenced code blocks, consistent indentation) before returning. " +
-                    "Side effects: when output_path is provided, writes the Markdown to disk (creates parent directories, overwrites existing files). " +
+                    "Side effects: when output_path is provided, writes the Markdown to disk (creates parent directories, refuses to overwrite existing files). " +
                     "When output_path is omitted, returns the Markdown string directly. " +
                     "Returns: Markdown string (if no output_path), or JSON { success, file_path, file_size_bytes, format } (if output_path set). " +
                     "Use this when you want to save Markdown to a file (with or without cleanup). " +
@@ -1143,7 +1145,7 @@ server.setRequestHandler(CallToolRequestSchema, ({ params }) =>
         getBrowser: async () => puppeteer.launch({ headless: true, executablePath: await findChrome() }),
         default_title: 'document',
         max_input_bytes: 10 * 1024 * 1024,
-    }));
+    }, localOutput));
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

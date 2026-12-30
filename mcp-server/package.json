@@ -4,6 +4,7 @@
     "description": "AI Answer Copier — MCP Server with 34 tools: batch convert, PDF, DOCX, HTML, Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode, Email HTML, CSV, JSON, XML, XLSX, LaTeX, RTF, and more. Plus document analysis, repair/lint, and HTML import.",
     "mcpName": "io.github.XJTLUmedia/markdown-formatter",
     "type": "module",
+    "engines": { "node": ">=22" },
     "main": "dist/index.js",
     "bin": {
         "markdown-mcp-server": "dist/index.js"
@@ -64,6 +65,7 @@
     },
     "dependencies": {
         "@modelcontextprotocol/sdk": "^1.25.3",
+        "@openclaw/fs-safe": "0.32.0",
         "docx": "^9.5.1",
         "entities": "^6.0.1",
         "mdast-util-to-string": "^4.0.0",

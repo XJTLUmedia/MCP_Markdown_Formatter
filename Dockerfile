@@ -1,5 +1,5 @@
 # ── Stage 1: Build ──────────────────────────────────────────
-FROM node:20-slim AS builder
+FROM node:22-slim AS builder
 
 WORKDIR /app/mcp-server
 
@@ -12,7 +12,7 @@ COPY mcp-server/src/ ./src/
 RUN npm run build
 
 # ── Stage 2: Production ────────────────────────────────────
-FROM node:20-slim
+FROM node:22-slim
 
 # Install Chromium for PDF/PNG export
 RUN apt-get update && \
