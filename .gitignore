@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Isolated release test artifacts
+/mcp-server/.rc-cache/
+/mcp-server/rc-artifacts/

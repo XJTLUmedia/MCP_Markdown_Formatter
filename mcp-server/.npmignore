@@ -8,3 +8,6 @@ PUBLISH_GUIDE.ps1
 *.docx
 *.tgz
 .mcpregistry_*
+
+.rc-cache/
+rc-artifacts/

@@ -143,6 +143,46 @@ Pre-configured prompt templates that orchestrate multiple tools:
 
 ## Quick Start
 
+### First successful export
+
+Use [the browser demo](https://ai-answer-copier.vercel.app/) without installing software, or connect a Streamable HTTP-capable MCP client to `https://ai-answer-copier.vercel.app/api/mcp`. Try only synthetic or non-sensitive data on the hosted service. For private documents, use the local server below.
+
+Start with Word and Excel exports (Chrome is not needed). Run `batch_convert` with one item containing this Markdown and formats `docx`, `xlsx`, `html`:
+
+```markdown
+# Meeting summary
+
+**Decision:** Approve sample.
+
+- Review demo
+- Confirm next step
+
+| Owner | Task |
+| --- | --- |
+| Lee | Review |
+| Pat | Test |
+```
+
+For HTTP, omit `output_dir` and `output_path`. Full DOCX/XLSX payloads are base64 strings inside each result's `content`; decode in your MCP client. Text formats return inline. For local stdio, set `output_dir` to `first-run`; the tool returns paths under your private export folder. Open the Word and Excel files and check the decision, headings, and table. Use a fresh name or directory for subsequent exports.
+
+Before installing locally, run `node --version` (22 or newer) and `npm --version` in your terminal. Chrome, Edge or Chromium is required for PDF and PNG, but not for DOCX, XLSX or HTML. For nonstandard browser installations set `PUPPETEER_EXECUTABLE_PATH` in your MCP server environment to the absolute browser executable path.
+
+If a Windows client cannot launch `npx`, first run `where.exe node` and `where.exe npx`, then try this Claude Desktop/Cursor-compatible alternative (merge it into existing `mcpServers`; do not replace other servers):
+
+```json
+{
+  "mcpServers": {
+    "ai-answer-copier": {
+      "command": "cmd.exe",
+      "args": ["/d", "/c", "npx", "-y", "@xjtlumedia/markdown-mcp-server@2.3.3"]
+    }
+  }
+}
+```
+
+For VS Code use the same entry under `servers` and set `"type": "stdio"`. Fully quit and restart the MCP client after configuration changes. If the server cannot start, inspect your client's MCP logs and confirm Node is visible to the client process.
+
+
 ### File output and migration
 
 **HTTP returns results inline.** Omit `output_path` and `output_dir`. Both are rejected over HTTP. Single binary conversions return a preview and file size. Use `batch_convert` for complete DOCX, XLSX or PDF files as base64, or local stdio to save a full PNG.
@@ -155,7 +195,7 @@ Pre-configured prompt templates that orchestrate multiple tools:
 
 ### Install via npx (Recommended)
 
-No installation needed — just configure your MCP client:
+No global installation needed. Install Node.js 22 or newer first, then configure your MCP client:
 
 ```json
 {
@@ -236,7 +276,7 @@ Use the same `npx` command pattern above in your client's MCP configuration.
     "markdown-formatter": {
       "command": "node",
       "args": [
-        "YOUR_PATH_TO_PROJECT/mcp-server/dist/mcp-server/src/index.js"
+        "YOUR_PATH_TO_PROJECT/mcp-server/dist/index.js"
       ]
     }
   }

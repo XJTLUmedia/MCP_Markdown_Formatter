@@ -1,10 +1,12 @@
 {
     "name": "@xjtlumedia/markdown-mcp-server",
-    "version": "2.3.2",
+    "version": "2.3.3",
     "description": "AI Answer Copier — MCP Server with 34 tools: batch convert, PDF, DOCX, HTML, Slack, Discord, JIRA, Confluence, AsciiDoc, RST, MediaWiki, BBCode, Textile, Org Mode, Email HTML, CSV, JSON, XML, XLSX, LaTeX, RTF, and more. Plus document analysis, repair/lint, and HTML import.",
     "mcpName": "io.github.XJTLUmedia/markdown-formatter",
     "type": "module",
-    "engines": { "node": ">=22" },
+    "engines": {
+        "node": ">=22"
+    },
     "main": "dist/index.js",
     "bin": {
         "markdown-mcp-server": "dist/index.js"
@@ -60,7 +62,8 @@
         "start": "node dist/index.js",
         "dev": "tsx src/index.ts",
         "build": "tsc",
-        "prepublishOnly": "npm run build",
+        "test:release": "npm run build && node scripts/release-smoke.mjs",
+        "prepublishOnly": "npm run test:release",
         "inspector": "npx @modelcontextprotocol/inspector"
     },
     "dependencies": {

@@ -15,12 +15,12 @@
     "url": "https://github.com/XJTLUmedia/MCP_Markdown_Formatter",
     "source": "github"
   },
-  "version": "2.3.2",
+  "version": "2.3.3",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@xjtlumedia/markdown-mcp-server",
-      "version": "2.3.2",
+      "version": "2.3.3",
       "transport": {
         "type": "stdio"
       }
